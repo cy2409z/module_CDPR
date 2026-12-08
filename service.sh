@@ -10,11 +10,13 @@ LOGFILE="$MODDIR/运行日志.log"
 #检查是否已有监控进程在运行
 if [ -f "$LOCKFILE" ]; then
     oldpid=$(cat "$LOCKFILE" 2>/dev/null)
-    if kill -0 "$oldpid" 2>/dev/null; then
+    if [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null \
+       && grep -q "service.sh" "/proc/$oldpid/cmdline" 2>/dev/null; then
         exit 0
     fi
 fi
 echo $$ > "$LOCKFILE"   #记录当前监控进程 PID
+trap 'rm -f "$LOCKFILE"' EXIT TERM INT HUP
 
 start_main() {
     rm -f "$PIDFILE"
@@ -27,7 +29,11 @@ start_main() {
 }
 
 is_running() {
-    [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null
+    [ -f "$PIDFILE" ] || return 1
+    _pid=$(cat "$PIDFILE" 2>/dev/null)
+    [ -n "$_pid" ] || return 1
+    kill -0 "$_pid" 2>/dev/null || return 1
+    grep -q "main.sh" "/proc/$_pid/cmdline" 2>/dev/null
 }
 
 remove_log() {
@@ -61,7 +67,7 @@ start_main
 while true; do
     sleep 1800
     R="$(sh "$CONFIG_HELPER" get MAX_SIZE)"
-    if [ $R != "0" ]; then
+    if [ "$R" != "0" ]; then
         remove_log
     fi
 done    

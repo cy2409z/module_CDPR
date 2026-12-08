@@ -1,5 +1,6 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
+LOG_FILE="/data/adb/modules/module_CDPR/运行日志.log"
 #STATE_FILE="$MODDIR/current_state"
 
 #write_lock() {

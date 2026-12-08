@@ -900,7 +900,7 @@
         message: true,
         log: true,
         autoClean: true,
-        cleanSize: 1024
+        cleanSize: 10240
     };
 
     async function readStoredSettings() {

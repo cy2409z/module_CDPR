@@ -22,12 +22,12 @@ send_notice() {
     # 物理震动反馈
     if [ "$text" = "限频已解除，系统接管" ]; then
         # 游戏模式：两次短震动（45ms）
-        su -c "cmd vibrator_manager synced oneshot 45"
+        cmd vibrator_manager synced oneshot 45
         sleep 0.1
-        su -c "cmd vibrator_manager synced oneshot 45"
+        cmd vibrator_manager synced oneshot 45
     else
         # 日常模式：一次稍长震动（120ms）
-        su -c "cmd vibrator_manager synced oneshot 120"
+        cmd vibrator_manager synced oneshot 120
     fi
 }
 

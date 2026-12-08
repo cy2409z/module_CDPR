@@ -39,7 +39,7 @@ while true; do
     if [ -f "$P0/scaling_max_freq" ]; then
         P0_MAX=$(cat "$P0/scaling_max_freq" 2>/dev/null)
         P0_CUR=$(cat "$P0/scaling_cur_freq" 2>/dev/null)
-        echo "大核集群 (Policy 0):"
+        echo "中核集群 (Policy 0):"
         echo "  当前限制上限: $((P0_MAX / 1000)) MHz"
         echo "  实时运行频率: $((P0_CUR / 1000)) MHz"
     fi
@@ -48,7 +48,7 @@ while true; do
     if [ -f "$P6/scaling_max_freq" ]; then
         P6_MAX=$(cat "$P6/scaling_max_freq" 2>/dev/null)
         P6_CUR=$(cat "$P6/scaling_cur_freq" 2>/dev/null)
-        echo "超大核集群 (Policy 6):"
+        echo "大核集群 (Policy 6):"
         echo "  当前限制上限: $((P6_MAX / 1000)) MHz"
         echo "  实时运行频率: $((P6_CUR / 1000)) MHz"
     fi

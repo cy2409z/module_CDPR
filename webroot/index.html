@@ -28,7 +28,7 @@
     <header class="topbar" role="banner">
         <div class="topbar-inner">
             <h1 class="topbar-title">晨夕敛光 - 骁龙8Gen5限频</h1>
-            <p class="topbar-version">版本：<strong>C1.3.1</strong></p>
+            <p class="topbar-version">版本：<strong>C1.5.2-Preview</strong></p>
         </div>
     </header>
 
@@ -38,21 +38,21 @@
             <section class="page is-active" id="page-home" aria-label="主页">
                 <!-- 运行状态 -->
                 <div class="status-grid reveal" style="--reveal-i: 0">
-                    <article class="status-card service-card" id="serviceCard" aria-label="服务运行中，PID 3360">
+                    <article class="status-card service-card" id="serviceCard" aria-label="服务状态未加载">
                         <div class="status-card-head">
                             <span class="live-dot" aria-hidden="true"></span>
-                            <span class="status-card-title" id="serviceStatusTitle">当前是静态页面，若看到此句则WebUI未正常加载</span>
+                            <span class="status-card-title" id="serviceStatusTitle">—</span>
                         </div>
                         <div class="pid-line">
                             <span class="pid-label">PID</span>
-                            <span class="pid-value" id="pidValue">3360</span>
+                            <span class="pid-value" id="pidValue">—</span>
                         </div>
                         <div class="status-card-foot">
                             <span class="foot-note">🥰</span>
                         </div>
                     </article>
 
-                    <article class="status-card games-card" aria-label="已添加游戏列表，共 153 项">
+                    <article class="status-card games-card" aria-label="已添加游戏列表">
                         <div class="status-card-head">
                             <span class="list-glyph" aria-hidden="true">
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
@@ -65,7 +65,7 @@
                             <span class="status-card-title">已添加游戏列表</span>
                         </div>
                         <div class="game-count">
-                            <span id="gameCount" data-count="153">153</span><span class="game-count-unit">项</span>
+                            <span id="gameCount" data-count="0">—</span><span class="game-count-unit">项</span>
                         </div>
                         <div class="status-card-foot">
                             <span class="foot-note">解除限频的应用</span>
@@ -74,7 +74,7 @@
                 </div>
 
                 <!-- 当前模式：位于 CPU 卡片上方 -->
-                <section class="mode-banner reveal" id="modeBanner" data-mode="daily" style="--reveal-i: 1" aria-label="当前模式：日常模式">
+                <section class="mode-banner reveal" id="modeBanner" data-mode="error" style="--reveal-i: 1" aria-label="当前模式：未正常运行">
                     <div class="mode-icon" aria-hidden="true">
                         <svg class="mode-icon-daily" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                             <path d="M4.5 19.5c0-8.5 5.3-14 15-15 .2 9.7-5.2 15-14 15Z"/>
@@ -94,12 +94,12 @@
                     </div>
                     <div class="mode-copy">
                         <span class="mode-eyebrow">当前模式</span>
-                        <strong class="mode-name" id="modeName">日常模式</strong>
-                        <span class="mode-desc" id="modeDesc">限频生效</span>
+                        <strong class="mode-name" id="modeName">未正常运行</strong>
+                        <span class="mode-desc" id="modeDesc">—</span>
                     </div>
                     <span class="mode-badge" id="modeBadge">
                         <span class="mode-badge-dot" aria-hidden="true"></span>
-                        <span id="modeBadgeText">当前是静态页面，若看到此句则WebUI未正常加载</span>
+                        <span id="modeBadgeText">—</span>
                     </span>
                 </section>
 
@@ -117,19 +117,19 @@
                         <article class="gauge-item">
                             <div class="gauge">
                                 <svg class="gauge-svg" viewBox="0 0 120 120" role="img" aria-labelledby="midGaugeLabel">
-                                    <title id="midGaugeLabel">中核占用 35%</title>
+                                    <title id="midGaugeLabel">中核占用 —%</title>
                                     <circle class="gauge-track" cx="60" cy="60" r="52"></circle>
                                     <circle class="gauge-fill" id="midRing" cx="60" cy="60" r="52"></circle>
                                 </svg>
                                 <div class="gauge-center">
-                                    <span class="gauge-value" id="midPercent" data-count="35">35</span><span class="gauge-unit">%</span>
+                                    <span class="gauge-value" id="midPercent" data-count="0">—</span><span class="gauge-unit">%</span>
                                 </div>
                             </div>
                             <h3 class="gauge-label">中核</h3>
-                            <p class="freq-line" id="midFreq" aria-label="当前频率 1.42 GHz，最大频率 10.00 GHz">
-                                <span class="freq-cur">1.42</span>
+                            <p class="freq-line" id="midFreq" aria-label="当前频率 — GHz，最大频率 — GHz">
+                                <span class="freq-cur">—</span>
                                 <span class="freq-sep">/</span>
-                                <span class="freq-max">2.02</span>
+                                <span class="freq-max">—</span>
                                 <span class="freq-unit">GHz</span>
                             </p>
                         </article>
@@ -137,19 +137,19 @@
                         <article class="gauge-item">
                             <div class="gauge">
                                 <svg class="gauge-svg" viewBox="0 0 120 120" role="img" aria-labelledby="bigGaugeLabel">
-                                    <title id="bigGaugeLabel">大核占用 52%</title>
+                                    <title id="bigGaugeLabel">大核占用 —%</title>
                                     <circle class="gauge-track" cx="60" cy="60" r="52"></circle>
                                     <circle class="gauge-fill" id="bigRing" cx="60" cy="60" r="52"></circle>
                                 </svg>
                                 <div class="gauge-center">
-                                    <span class="gauge-value" id="bigPercent" data-count="52">52</span><span class="gauge-unit">%</span>
+                                    <span class="gauge-value" id="bigPercent" data-count="0">—</span><span class="gauge-unit">%</span>
                                 </div>
                             </div>
                             <h3 class="gauge-label">大核</h3>
-                            <p class="freq-line" id="bigFreq" aria-label="当前频率 2.42 GHz，最大频率 10.00 GHz">
-                                <span class="freq-cur">2.42</span>
+                            <p class="freq-line" id="bigFreq" aria-label="当前频率 — GHz，最大频率 — GHz">
+                                <span class="freq-cur">—</span>
                                 <span class="freq-sep">/</span>
-                                <span class="freq-max">3.20</span>
+                                <span class="freq-max">—</span>
                                 <span class="freq-unit">GHz</span>
                             </p>
                         </article>
@@ -170,19 +170,19 @@
                         <article class="gauge-item">
                             <div class="gauge">
                                 <svg class="gauge-svg" viewBox="0 0 120 120" role="img" aria-labelledby="gpuGaugeLabel">
-                                    <title id="gpuGaugeLabel">GPU 占用 34%</title>
+                                    <title id="gpuGaugeLabel">GPU 占用 —%</title>
                                     <circle class="gauge-track" cx="60" cy="60" r="52"></circle>
                                     <circle class="gauge-fill" id="gpuRing" cx="60" cy="60" r="52"></circle>
                                 </svg>
                                 <div class="gauge-center">
-                                    <span class="gauge-value" id="gpuPercent" data-count="34">34</span><span class="gauge-unit">%</span>
+                                    <span class="gauge-value" id="gpuPercent" data-count="0">—</span><span class="gauge-unit">%</span>
                                 </div>
                             </div>
                             <h3 class="gauge-label">GPU</h3>
-                            <p class="freq-line" id="gpuFreq" aria-label="当前频率 680 MHz，最大频率 1000 MHz">
-                                <span class="freq-cur">680</span>
+                            <p class="freq-line" id="gpuFreq" aria-label="当前频率 — MHz，最大频率 — MHz">
+                                <span class="freq-cur">—</span>
                                 <span class="freq-sep">/</span>
-                                <span class="freq-max">1000</span>
+                                <span class="freq-max">—</span>
                                 <span class="freq-unit">MHz</span>
                             </p>
                         </article>
@@ -293,7 +293,7 @@
                     <div class="field-row" id="cleanSizeRow">
                         <label for="cleanSize">清理阈值</label>
                         <div class="input-suffix">
-                            <input type="number" id="cleanSize" value="1024" min="0" inputmode="numeric">
+                            <input type="number" id="cleanSize" value="10240" min="0" inputmode="numeric">
                             <span>B</span>
                         </div>
                     </div>
@@ -316,7 +316,7 @@
                             </svg>
                         </span>
                         <span class="row-copy"><strong>包名列表</strong><span>管理纳入限频的应用</span></span>
-                        <span class="row-value" id="settingsGameCount">153</span>
+                        <span class="row-value" id="settingsGameCount">—</span>
                         <span class="chevron" aria-hidden="true">›</span>
                     </button>
                     
@@ -340,12 +340,12 @@
                 <section class="panel pkg-panel reveal" style="--reveal-i: 0" aria-labelledby="pkgTitle">
                     <header class="pkg-head">
                         <h3 class="pkg-title" id="pkgTitle">游戏包名列表</h3>
-                        <p class="pkg-desc">每行一个包名，# 开头为注释。前台（含分屏 / 小窗）命中列表即解除限频。</p>
+                        <p class="pkg-desc">每行一个包名，# 开头为注释。前台命中列表即解除限频。</p>
                     </header>
 
                     <div class="pkg-count-row">
                         <span class="pkg-count-label">已收录游戏</span>
-                        <span class="pkg-count-value"><span id="pkgCount">153</span> 款</span>
+                        <span class="pkg-count-value"><span id="pkgCount">—</span> 款</span>
                     </div>
 
                     <div class="pkg-section">
@@ -362,7 +362,7 @@
                         <textarea class="pkg-editor" id="pkgEditor" rows="10"
                             spellcheck="false" autocapitalize="off" autocomplete="off"
                             aria-describedby="pkgDescText"></textarea>
-                        <span class="sr-only" id="pkgDescText">每行一个包名，井号开头为注释，保存后守护进程自动重载</span>
+                        <span class="sr-only" id="pkgDescText">每行一个包名，井号开头为注释，需手动重启脚本才能生效</span>
                     </div>
 
                     <div class="pkg-actions">
@@ -388,9 +388,9 @@
                 </div>
 
                 <section class="panel">
-                    <div class="info-row"><span>模块版本</span><strong>C1.3.1</strong></div>
+                    <div class="info-row"><span>模块版本</span><strong>C1.5.2-Preview</strong></div>
                     <div class="info-row"><span>适配平台</span><strong>Snapdragon 8 Gen 5</strong></div>
-                    <div class="info-row"><span>构建时间</span><strong>2026-11-14 23:45</strong></div>
+                    <div class="info-row"><span>构建时间</span><strong>2026-12-05 12:45</strong></div>
                     <div class="info-row"><span>交流群</span><strong>915245823</strong></div>
                 </section>
 
@@ -398,7 +398,7 @@
                     <p>日用时限制频率避免爆发带来的高功耗，游戏时解除限制放给系统调度</p>
                 </section>
 
-                <p class="about-foot">晨夕敛光 · C1.3.1</p>
+                <p class="about-foot">晨夕敛光 · C1.5.2-Preview</p>
             </section>
         </main>
 

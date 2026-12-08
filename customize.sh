@@ -1,7 +1,7 @@
 SKIPUNZIP=1
 
 ui_print "晨夕敛光 - 骁龙8Gen5限频"
-ui_print "当前版本：C1.3.1 - 20261114"
+ui_print "当前版本：C1.5.2-Preview - 20261205"
 
 #设备信息
 SOC_MODEL=$(getprop ro.soc.model)
@@ -45,8 +45,8 @@ TIMEOUT=30
 SCHED_OPS="scaling_max_freq|scaling_min_freq|scaling_governor|cpu_boost|sched_boost|schedtune|sched_walt|walt|pelt_multiplier"
 FREQ_OPS="cpufreq|core_ctl|max_freq|min_freq"
 BIND_OPS="cpuset|AppOpt|appopt|taskset|affinity|threads\.json|categories\.json"
-GPU_OPS="gpu_max_freq|gpu_min_freq|gpu_pwrlevel|kgsl|adreno_idler|max_gpuclk|min_pwrlevel"
-OTHER_OPS="perfhal|perfservice|perfmgr|MiuiPerf|gameopt|boost|powerhal|power\.HAL|miperf|oiface|horae"
+GPU_OPS="gpu_max_freq|gpu_min_freq|gpu_pwrlevel|kgsl_3d0|adreno_idler|max_gpuclk|min_pwrlevel"
+OTHER_OPS="perfhal|perfservice|perfmgr|MiuiPerf|gameopt|cpu_boost|sched_boost|boost_pulse|powerhal|power\.HAL|miperf|oiface|horae"
 
 ALL_OPS="$SCHED_OPS|$FREQ_OPS|$BIND_OPS|$GPU_OPS|$OTHER_OPS"
 MAX_HITS=10
@@ -307,15 +307,41 @@ else
 fi
 
 
+# 升级时保留已有运行日志
+LOG_SOURCE=""
+OLD_LOG="/data/adb/modules/module_CDPR/运行日志.log"
+if [ -f "$OLD_LOG" ]; then
+    LOG_SOURCE="$OLD_LOG"
+elif [ -f "$MODPATH/运行日志.log" ]; then
+    LOG_SOURCE="$MODPATH/运行日志.log"
+fi
+LOG_BACKUP="$MODPATH/.运行日志.log.backup.$$"
+if [ -n "$LOG_SOURCE" ]; then
+    if ! cp -p "$LOG_SOURCE" "$LOG_BACKUP"; then
+        abort "无法备份已有运行日志，已取消安装以避免日志丢失"
+        exit 1
+    fi
+fi
+
 #解压
 ui_print ""
 ui_print "  [>] 正在释放模块文件..."
 unzip -o "$ZIPFILE" -x 'META-INF/*' -d "$MODPATH" >/dev/null 2>&1
 UNZIP_STATUS=$?
 if [ $UNZIP_STATUS -ne 0 ]; then
+    rm -f "$LOG_BACKUP"
     ui_print "  [✗] 释放失败 (code: $UNZIP_STATUS)"
     abort "请尝试重新下载模块"
     exit 1
+fi
+
+# 恢复升级前的运行日志
+if [ -f "$LOG_BACKUP" ]; then
+    if ! cp -p "$LOG_BACKUP" "$MODPATH/运行日志.log"; then
+        abort "无法恢复已有运行日志，请检查存储空间和权限"
+        exit 1
+    fi
+    rm -f "$LOG_BACKUP"
 fi
 
 #配置文件检测
@@ -374,16 +400,16 @@ set_perm $MODPATH/service.sh 0 0 0755
 set_perm $MODPATH/main.sh 0 0 0755
 set_perm $MODPATH/post-fs-data.sh 0 0 0755
 set_perm $MODPATH/uninstall.sh 0 0 0755
-set_perm $MODPATH/res/config_helper.sh 0 0 0755
-set_perm $MODPATH/res/check_frequency.sh 0 0 0755
+set_perm $MODPATH/scripts/config_helper.sh 0 0 0755
+set_perm $MODPATH/scripts/check_frequency.sh 0 0 0755
 
 ui_print "权限设置完成！"
-ui_print "[ C1.3.1 更新内容 ]"
-ui_print "  ► 修复Sukisu系管理器WebUI异常的问题"
-ui_print "  ► 重构多处代码，优化效率并减少开销"
-ui_print "  ► 重构WebUI界面和后端逻辑"
-ui_print "  ► 尝试修复部分已知问题"
-ui_print "  ► 吃了两碗大米饭，配菜是西红柿炒鸡蛋"
+ui_print "[ C1.5.2-Preview 更新内容 ]"
+ui_print "  ► 前台检测恢复为 dumpsys"
+ui_print "  ► 日常态内建 read 守值"
+ui_print "  ► 卸载动态恢复频率，不再硬编码设备参数"
+ui_print "  ► 冲突扫描关键词收紧，减少误报"
+ui_print "  ► 修复权限路径、WebUI 一致性等多项缺陷"
 ui_print ""
 ui_print "  [✓] 安装完成，重启后生效"
 
