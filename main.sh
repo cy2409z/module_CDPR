@@ -3,7 +3,7 @@
 #
 # 检测：dumpsys window → 当前焦点、焦点窗口、保持屏幕常亮窗口、顶层全屏窗口
 #
-# 语义：活跃窗口中有白名单应用或相机，就解除限频；相机切换静默执行。
+# 充电豁免优先，其次为相机和白名单应用。只有日常与游戏直接互切才提示。
 #
 # 目录结构（与本脚本同级）：
 #   main.sh
@@ -12,7 +12,10 @@
 #   scripts/logger.sh         logger.sh <文本>
 
 MODDIR=${0%/*}
-[ "$MODDIR" = "$0" ] && MODDIR=$(pwd)
+[ "$MODDIR" = "$0" ] && MODDIR=.
+MODDIR=$(CDPATH= cd "$MODDIR" && pwd -P) || exit 1
+# 将相对路径入口统一成绝对路径，保证 /proc 身份检查一致。
+case "$0" in "$MODDIR/main.sh") ;; *) exec sh "$MODDIR/main.sh" "$@" ;; esac
 
 STATE_FILE="$MODDIR/current_state"
 GAME_LIST_FILE="$MODDIR/res/packages.txt"
@@ -26,16 +29,23 @@ P6_DIR="/sys/devices/system/cpu/cpufreq/policy6"
 # GPU
 GPU_DIR="/sys/class/kgsl/kgsl-3d0"
 
-# ─── 单实例 ───
-if [ -f "$PIDFILE" ]; then
-    _old=$(cat "$PIDFILE" 2>/dev/null)
-    if [ -n "$_old" ] && [ "$_old" != "$$" ] && kill -0 "$_old" 2>/dev/null \
-       && grep -q "main.sh" "/proc/$_old/cmdline" 2>/dev/null; then
-        echo "已有实例在运行: $_old" >&2
-        exit 1
-    fi
+# ─── 单实例（保留 PID 检查，不新增原子锁）───
+. "$MODDIR/scripts/process_helper.sh" || exit 1
+. "$MODDIR/scripts/charging.sh" || exit 1
+if read_pid "$PIDFILE" "$MODDIR/main.sh"; then
+    echo "已有实例在运行: $FOUND_PID" >&2
+    exit 1
 fi
-echo $$ > "$PIDFILE"
+[ -f "$MODDIR/res/stopping" ] && exit 0
+rm -f "$STATE_FILE" 2>/dev/null
+printf '%s\n' "$$" > "$PIDFILE" || exit 1
+SLEEP_PID=
+pause() {
+    sleep "$1" &
+    SLEEP_PID=$!
+    wait "$SLEEP_PID" 2>/dev/null || true
+    SLEEP_PID=
+}
 
 log()    { sh "$MODDIR/scripts/logger.sh" "$1" >/dev/null 2>&1; }
 notify() { ( sh "$MODDIR/scripts/notify.sh" "$1" "$2" ) >/dev/null 2>&1 & }
@@ -48,20 +58,11 @@ readv() {
     return 0
 }
 
-# ─── 日常模式：限频 + 守值 ───
-# 说明：状态变化时才发通知；每次调用都校验底层真实值（系统/游戏空间会改回去）
+# 日常守值。模式、日志与提示统一由 switch_mode 处理。
 apply_normal_mode() {
-    readv "$STATE_FILE"
-    if [ "$RV" != "normal" ]; then
-        echo "normal" > "$STATE_FILE"
-        [ "$1" != "silent" ] && notify "晨夕敛光 - 骁龙8Gen5限频" "日常限频已开启"
-        log "切换至日常模式"
-    fi
-
     if [ -d "$P0_DIR" ]; then
         readv "$P0_DIR/scaling_max_freq"
         if [ "$RV" != "2266000" ]; then
-            chmod 644 "$P0_DIR/scaling_max_freq" 2>/dev/null
             echo 2266000 > "$P0_DIR/scaling_max_freq" 2>/dev/null
         fi
     fi
@@ -69,7 +70,6 @@ apply_normal_mode() {
     if [ -d "$P6_DIR" ]; then
         readv "$P6_DIR/scaling_max_freq"
         if [ "$RV" != "1651000" ]; then
-            chmod 644 "$P6_DIR/scaling_max_freq" 2>/dev/null
             echo 1651000 > "$P6_DIR/scaling_max_freq" 2>/dev/null
         fi
     fi
@@ -77,96 +77,141 @@ apply_normal_mode() {
     if [ -d "$GPU_DIR" ]; then
         readv "$GPU_DIR/max_gpuclk"
         if [ "$RV" != "500000000" ]; then
-            chmod 644 "$GPU_DIR/max_gpuclk" 2>/dev/null
-            chmod 644 "$GPU_DIR/max_pwrlevel" 2>/dev/null
             echo 13 > "$GPU_DIR/max_pwrlevel" 2>/dev/null
             echo 500000000 > "$GPU_DIR/max_gpuclk" 2>/dev/null
         fi
     fi
 }
 
-# ─── 游戏模式：解除限频，交给系统调度 ───
-apply_game_mode() {
-    # 双保险：状态已是 game 就直接返回，游戏内不重复写
-    readv "$STATE_FILE"
-    [ "$RV" = "game" ] && return 0
+# 只对明确写失败的节点重试一次。系统另有温控上限时不强行追写。
+release_node() {
+    if [ -f "$1" ]; then
+        { printf '%s\n' "$2" > "$1"; } 2>/dev/null && return 0
+        { printf '%s\n' "$2" > "$1"; } 2>/dev/null && return 0
+    fi
+    RELEASE_ERRORS="${RELEASE_ERRORS}$1 "
+}
 
-    log "切换至游戏模式，触发应用:$1"
-
+release_limits() {
+    local policy
+    RELEASE_ERRORS=
     for policy in "$P0_DIR" "$P6_DIR"; do
-        if [ -d "$policy" ]; then
-            chmod 644 "$policy/scaling_max_freq" "$policy/scaling_min_freq" 2>/dev/null
-            readv "$policy/cpuinfo_max_freq"
-            [ -n "$RV" ] && echo "$RV" > "$policy/scaling_max_freq" 2>/dev/null
-        fi
+        readv "$policy/cpuinfo_max_freq"
+        case "$RV" in
+            ''|0|*[!0-9]*) RELEASE_ERRORS="${RELEASE_ERRORS}$policy/cpuinfo_max_freq " ;;
+            *) release_node "$policy/scaling_max_freq" "$RV" ;;
+        esac
     done
+    release_node "$GPU_DIR/max_gpuclk" 1225000000
+    release_node "$GPU_DIR/max_pwrlevel" 0
+}
 
-    if [ -d "$GPU_DIR" ]; then
-        chmod 644 "$GPU_DIR/max_gpuclk" 2>/dev/null
-        chmod 644 "$GPU_DIR/max_pwrlevel" 2>/dev/null
-        echo 1225000000 > "$GPU_DIR/max_gpuclk" 2>/dev/null
-        echo 0 > "$GPU_DIR/max_pwrlevel" 2>/dev/null
+# MODE 区分四种原因，相机在 WebUI 沿用游戏模式。原因变化不重复解除。
+switch_mode() {
+    local next="$1" state="$1" previous="$MODE"
+    [ "$next" != normal ] || apply_normal_mode
+    if [ "$previous" != "$next" ]; then
+        if [ "$next" != normal ] && { [ "$previous" = normal ] || [ "$previous" = init ]; }; then
+            release_limits
+        fi
+        MODE="$next"
+        case "$next" in
+            charging)
+                log "切换至充电模式"
+                charge_log "$previous" 2>/dev/null ;;
+            normal) log "切换至日常模式" ;;
+            camera) log "切换至相机豁免" ;;
+            game) log "切换至游戏模式，触发应用:$2" ;;
+        esac
+        case "$previous/$next" in
+            game/normal) notify "晨夕敛光 - 骁龙8Gen5限频" "日常限频已开启" ;;
+            normal/game) [ -n "$RELEASE_ERRORS" ] || notify "晨夕敛光 - 骁龙8Gen5限频" "限频已解除，系统接管" ;;
+        esac
     fi
 
-    echo "game" > "$STATE_FILE"
-    [ "$2" != "silent" ] && notify "晨夕敛光 - 骁龙8Gen5限频" "限频已解除，系统接管"
-    return 0
+    [ "$state" != camera ] || state=game
+    if [ "$state" != normal ] && [ -n "$RELEASE_ERRORS" ]; then state="${state}_unconfirmed"; fi
+    if [ "$PUBLISHED" != "$state" ]; then
+        printf '%s\n' "$state" > "$STATE_FILE.tmp" && mv -f "$STATE_FILE.tmp" "$STATE_FILE" && PUBLISHED="$state"
+    fi
 }
 
 # ─── 退出清理 ───
 cleanup() {
     trap - EXIT TERM INT HUP
-    rm -f "$PIDFILE"
+    if [ -n "$SLEEP_PID" ]; then
+        kill "$SLEEP_PID" 2>/dev/null
+        wait "$SLEEP_PID" 2>/dev/null
+    fi
+    remove_owned_pid "$PIDFILE" "$$"
     exit 0
 }
 trap cleanup EXIT TERM INT HUP
 
-# ─── 启动：清除旧状态，首轮按活跃应用初始化，避免相机内先触发日常提醒 ───
+# ─── 包名列表：只在启动时读取一次；保存后由 WebUI 终止本进程，交由 service.sh 重启 ───
+GAMES=" "
+load_packages() {
+    local parsed
+    [ -f "$GAME_LIST_FILE" ] && [ ! -L "$GAME_LIST_FILE" ] || return 1
+    parsed=$(awk '
+        { sub(/#.*/, ""); gsub(/^[ \t\r]+|[ \t\r]+$/, "") }
+        /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/ { printf "%s ", $0 }
+    ' "$GAME_LIST_FILE") || return 1
+    GAMES=" $parsed"
+    return 0
+}
+
+if ! load_packages; then
+    GAMES=" "
+    log "包名列表读取失败，本次启动暂不匹配列表游戏"
+fi
+is_game() {
+    case "$GAMES" in *" $1 "*) return 0 ;; esac
+    return 1
+}
+
+# 首轮直接初始化目标模式，重启不产生额外提示。
 log "服务启动，强制初始化"
-rm -f "$STATE_FILE" 2>/dev/null
-CAMERA_ACTIVE=0
+MODE=init
+PUBLISHED=
+RELEASE_ERRORS=
 
 # ─── 主循环：使用 dumpsys 获取当前活跃窗口 ───
 while true; do
-    # 同时抓取焦点应用、底层全屏应用和保持屏幕常亮的应用
-    CURRENT_APPS=$(dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp|mHoldScreenWindow|mTopFullscreenOpaque' | sed -E 's/.* ([a-zA-Z0-9.]+)\/.*/\1/' | sort -u)
+    [ -f "$MODDIR/res/stopping" ] && exit 0
+    check_charging
+    [ -f "$MODDIR/res/stopping" ] && exit 0
+    if [ "$CHARGE_ACTIVE" = 1 ]; then
+        switch_mode charging
+        pause 5
+        continue
+    fi
 
-    GAME_RUNNING=0
+    # 一次筛选四类窗口并提取包名。重复命中不影响模式，按窗口输出顺序处理。
+    CURRENT_APPS=$(dumpsys window 2>/dev/null | sed -nE '
+        /mCurrentFocus|mFocusedApp|mHoldScreenWindow|mTopFullscreenOpaque/s#.* ([a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+)/.*#\1#p
+    ')
+
+    # 拔线后先确认前台，空结果时保持上次策略，避免游戏中瞬间回限。
+    if [ -z "$CURRENT_APPS" ]; then
+        case "$MODE" in game|camera) pause 10 ;; *) pause 5 ;; esac
+        continue
+    fi
+    NEXT=normal
     GAME_APP=""
-    PREVIOUS_CAMERA_ACTIVE="$CAMERA_ACTIVE"
-    CAMERA_ACTIVE=0
 
     # 相机优先且独立于包名列表；游戏命中后继续扫描，避免漏掉后面的相机
     for app in $CURRENT_APPS; do
         if [ "$app" = "$CAMERA_APP" ]; then
-            CAMERA_ACTIVE=1
-            GAME_RUNNING=1
-            GAME_APP="$app"
+            NEXT=camera
             break
         fi
-        if [ -n "$app" ] && [ "$app" != "null" ] && [ "$GAME_RUNNING" = "0" ]; then
-            if grep -q -w "$app" "$GAME_LIST_FILE" 2>/dev/null; then
-                GAME_RUNNING=1
-                GAME_APP="$app"
-            fi
+        if [ "$NEXT" = normal ] && is_game "$app"; then
+            NEXT=game
+            GAME_APP="$app"
         fi
     done
 
-    if [ "$GAME_RUNNING" = "1" ]; then
-        if [ "$CAMERA_ACTIVE" = "1" ]; then
-            apply_game_mode "$GAME_APP" silent
-        else
-            apply_game_mode "$GAME_APP"
-        fi
-        # 解限频期间低频检测
-        sleep 10
-    else
-        if [ "$PREVIOUS_CAMERA_ACTIVE" = "1" ]; then
-            apply_normal_mode silent
-        else
-            apply_normal_mode
-        fi
-        # 日常使用拉长检测间隔，降低开销
-        sleep 5
-    fi
+    switch_mode "$NEXT" "$GAME_APP"
+    if [ "$NEXT" = normal ]; then pause 5; else pause 10; fi
 done

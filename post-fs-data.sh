@@ -7,7 +7,6 @@ LOG_FILE="/data/adb/modules/module_CDPR/运行日志.log"
 #    local node="$1"
 #    local val="$2"
 #    if [ -f "$node" ]; then
-#        chmod 644 "$node" 2>/dev/null
 #        echo "$val" > "$node" 2>/dev/null
 #    fi
 #}

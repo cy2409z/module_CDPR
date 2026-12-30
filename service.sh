@@ -1,49 +1,87 @@
 #!/system/bin/sh
-#晨夕敛光后台守护进程
+# 晨夕敛光后台守护进程：复用存活主进程，不提前删除其 PID。
 MODDIR=${0%/*}
+[ "$MODDIR" = "$0" ] && MODDIR=.
+MODDIR=$(CDPATH= cd "$MODDIR" && pwd -P) || exit 1
+# 将相对路径入口统一成绝对路径，保证 /proc 身份检查一致。
+case "$0" in "$MODDIR/service.sh") ;; *) exec sh "$MODDIR/service.sh" "$@" ;; esac
 MAINSCRIPT="$MODDIR/main.sh"
 PIDFILE="$MODDIR/res/module.pid"
 LOCKFILE="$MODDIR/res/daemon.pid"
 CONFIG_HELPER="$MODDIR/scripts/config_helper.sh"
 LOGFILE="$MODDIR/运行日志.log"
+. "$MODDIR/scripts/process_helper.sh" || exit 1
 
-#检查是否已有监控进程在运行
-if [ -f "$LOCKFILE" ]; then
-    oldpid=$(cat "$LOCKFILE" 2>/dev/null)
-    if [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null \
-       && grep -q "service.sh" "/proc/$oldpid/cmdline" 2>/dev/null; then
-        exit 0
-    fi
-fi
-echo $$ > "$LOCKFILE"   #记录当前监控进程 PID
-trap 'rm -f "$LOCKFILE"' EXIT TERM INT HUP
+read_pid "$LOCKFILE" "$MODDIR/service.sh" && exit 0
+[ -f "$MODDIR/res/stopping" ] && exit 0
+printf '%s\n' "$$" > "$LOCKFILE" || exit 1
+MAIN_PID=
+SLEEP_PID=
 
-start_main() {
-    rm -f "$PIDFILE"
-    sh "$MAINSCRIPT" &
-    local wait=0
-    while [ ! -f "$PIDFILE" ] && [ $wait -lt 50 ]; do
-        sleep 0.1
-        wait=$((wait + 1))
-    done
+pause() {
+    sleep "$1" &
+    SLEEP_PID=$!
+    wait "$SLEEP_PID"
+    SLEEP_PID=
 }
 
+cleanup() {
+    trap - EXIT TERM INT HUP
+    if [ -n "$SLEEP_PID" ]; then
+        kill "$SLEEP_PID" 2>/dev/null
+        wait "$SLEEP_PID" 2>/dev/null
+    fi
+    local failed=0 target
+    # 即使主进程尚未写入 PID，也能停止刚启动的子进程；失败不无限 wait。
+    if stop_process "$MAIN_PID" "$MAINSCRIPT"; then
+        [ -n "$MAIN_PID" ] && wait "$MAIN_PID" 2>/dev/null
+    else
+        failed=1
+    fi
+    if read_pid "$PIDFILE" "$MAINSCRIPT"; then
+        target="$FOUND_PID"
+        if stop_process "$target" "$MAINSCRIPT"; then
+            remove_owned_pid "$PIDFILE" "$target"
+        else
+            # 保留仍存活进程的记录，供卸载再次确认，不能伪装已停止。
+            failed=1
+        fi
+    fi
+    remove_owned_pid "$LOCKFILE" "$$"
+    exit "$failed"
+}
+trap cleanup EXIT TERM INT HUP
+
 is_running() {
-    [ -f "$PIDFILE" ] || return 1
-    _pid=$(cat "$PIDFILE" 2>/dev/null)
-    [ -n "$_pid" ] || return 1
-    kill -0 "$_pid" 2>/dev/null || return 1
-    grep -q "main.sh" "/proc/$_pid/cmdline" 2>/dev/null
+    read_pid "$PIDFILE" "$MAINSCRIPT"
+}
+
+start_main() {
+    [ -f "$MODDIR/res/stopping" ] && return 1
+    if is_running; then
+        MAIN_PID="$FOUND_PID"
+        return 0
+    fi
+    # 仅失效记录可以清理；主进程自身也会做身份检查。
+    rm -f "$PIDFILE"
+    sh "$MAINSCRIPT" &
+    MAIN_PID=$!
+    local count=0
+    while [ "$count" -lt 50 ]; do
+        is_running && return 0
+        kill -0 "$MAIN_PID" 2>/dev/null || break
+        pause 0.1
+        count=$((count + 1))
+    done
+    return 1
 }
 
 remove_log() {
-    if [ -f "$CONFIG_HELPER" ]; then
-        MAX_SIZE="$(sh "$CONFIG_HELPER" get MAX_SIZE)"
-        if [ -z "$MAX_SIZE" ]; then
-            MAX_SIZE="10240"
-        fi
-    fi
-
+    local MAX_SIZE FILE_SIZE KEEP_SIZE TEMP_LOG
+    MAX_SIZE=$(sh "$CONFIG_HELPER" get MAX_SIZE)
+    case "$MAX_SIZE" in ''|*[!0-9]*) MAX_SIZE=10240 ;; esac
+    [ "$MAX_SIZE" -gt 0 ] 2>/dev/null || return 0
+    [ -f "$LOGFILE" ] || return 0
     FILE_SIZE=$(wc -c < "$LOGFILE" 2>/dev/null | tr -d ' ')
     if [ -n "$FILE_SIZE" ] && [ "$FILE_SIZE" -gt "$MAX_SIZE" ]; then
         KEEP_SIZE=$((FILE_SIZE / 2))
@@ -58,24 +96,22 @@ remove_log() {
     fi
 }
 while [ "$(getprop sys.boot_completed)" != "1" ]; do
-    sleep 5
+    [ -f "$MODDIR/res/stopping" ] && exit 0
+    pause 5
 done
 
 start_main
-
-(
+# 日志清理并入守护循环，不再额外创建长期存活的日志子进程。
+LOG_ROUNDS=0
 while true; do
-    sleep 1800
-    R="$(sh "$CONFIG_HELPER" get MAX_SIZE)"
-    if [ "$R" != "0" ]; then
-        remove_log
-    fi
-done    
-) &
-
-while true; do
+    [ -f "$MODDIR/res/stopping" ] && exit 0
     if ! is_running; then
-        start_main  #尝试重启服务
+        start_main
     fi
-    sleep 30
+    pause 30
+    LOG_ROUNDS=$((LOG_ROUNDS + 1))
+    if [ "$LOG_ROUNDS" -ge 60 ]; then
+        remove_log
+        LOG_ROUNDS=0
+    fi
 done

@@ -37,10 +37,6 @@ notification_simulation() {
     local text="${2}"
     [ "$MESSAGE" != "1" ] && return
 
-    if test "$(pm list package | grep -w "com.google.android.ext.services")" != ""; then
-        cmd notification allow_assistant "com.google.android.ext.services/android.ext.services.notification.Assistant"
-    fi
-    
     test -z "${title}" && title="晨夕敛光"
     test -z "${text}" && text="您未给出任何信息"
 

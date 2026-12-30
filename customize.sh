@@ -1,7 +1,7 @@
 SKIPUNZIP=1
 
 ui_print "晨夕敛光 - 骁龙8Gen5限频"
-ui_print "当前版本：C1.5.2-Preview - 20261205"
+ui_print "当前版本：C1.5.5-Beta - 2026-12-28 00:40:28"
 
 #设备信息
 SOC_MODEL=$(getprop ro.soc.model)
@@ -307,91 +307,91 @@ else
 fi
 
 
-# 升级时保留已有运行日志
-LOG_SOURCE=""
-OLD_LOG="/data/adb/modules/module_CDPR/运行日志.log"
-if [ -f "$OLD_LOG" ]; then
-    LOG_SOURCE="$OLD_LOG"
-elif [ -f "$MODPATH/运行日志.log" ]; then
-    LOG_SOURCE="$MODPATH/运行日志.log"
-fi
-LOG_BACKUP="$MODPATH/.运行日志.log.backup.$$"
-if [ -n "$LOG_SOURCE" ]; then
-    if ! cp -p "$LOG_SOURCE" "$LOG_BACKUP"; then
-        abort "无法备份已有运行日志，已取消安装以避免日志丢失"
-        exit 1
-    fi
-fi
-
-#解压
-ui_print ""
-ui_print "  [>] 正在释放模块文件..."
-unzip -o "$ZIPFILE" -x 'META-INF/*' -d "$MODPATH" >/dev/null 2>&1
-UNZIP_STATUS=$?
-if [ $UNZIP_STATUS -ne 0 ]; then
-    rm -f "$LOG_BACKUP"
-    ui_print "  [✗] 释放失败 (code: $UNZIP_STATUS)"
-    abort "请尝试重新下载模块"
+# 升级数据：先备份，再解压；失败时保留备份，不执行旧配置中的代码。
+: "${MODPATH:?安装目标目录未设置}"
+MODPATH=$(CDPATH= cd "$MODPATH" && pwd -P) || exit 1
+[ "$MODPATH" != "/" ] || exit 1
+# 独立于 MODPATH，避免管理器 abort 自动清除安装目录时一起丢失备份。
+BACKUP_ROOT="/data/adb/module_CDPR-backups"
+BACKUP_DIR="$BACKUP_ROOT/upgrade.$$"
+if ! { mkdir -p "$BACKUP_ROOT" && chmod 700 "$BACKUP_ROOT" && mkdir "$BACKUP_DIR" && chmod 700 "$BACKUP_DIR"; }; then
+    abort "无法创建升级备份目录，已取消安装"
     exit 1
 fi
-
-# 恢复升级前的运行日志
-if [ -f "$LOG_BACKUP" ]; then
-    if ! cp -p "$LOG_BACKUP" "$MODPATH/运行日志.log"; then
-        abort "无法恢复已有运行日志，请检查存储空间和权限"
-        exit 1
+upgrade_fail() {
+    ui_print "备份保留于: $BACKUP_DIR（请妥善保存，用于恢复）"
+    abort "$1"
+    exit 1
+}
+backup_data() {
+    local rel="$1" name="$2" source=""
+    if [ -f "/data/adb/modules/module_CDPR/$rel" ]; then
+        source="/data/adb/modules/module_CDPR/$rel"
+    elif [ -f "$MODPATH/$rel" ]; then
+        source="$MODPATH/$rel"
     fi
-    rm -f "$LOG_BACKUP"
+    [ -n "$source" ] || return 0
+    cp -p "$source" "$BACKUP_DIR/$name" || upgrade_fail "备份失败: $rel，尚未覆盖模块文件"
+}
+backup_data "res/config.conf" config.conf
+backup_data "res/packages.txt" packages.txt
+backup_data "运行日志.log" runtime.log
+backup_data "充电日志.log" charging.log
+
+ui_print ""
+ui_print "  [>] 正在释放模块文件..."
+unzip -o "$ZIPFILE" -x 'META-INF/*' -d "$MODPATH" >/dev/null 2>&1 || upgrade_fail "释放模块失败，已有数据备份尚未删除"
+
+if [ -f "$BACKUP_DIR/config.conf" ]; then
+    # 新模板决定可用键/注释；只迁移已知且通过范围检查的旧值。
+    # 用文件名判别，不用 NR==FNR，旧配置为空时也能正确处理新模板。
+    awk -v report="$BACKUP_DIR/config-warnings" '
+        FILENAME == ARGV[1] {
+            line=$0; sub(/\r$/, "", line)
+            if (line ~ /^[ \t]*#/ || index(line,"=")==0) next
+            key=line; sub(/=.*/, "", key); gsub(/^[ \t]+|[ \t]+$/, "", key)
+            value=substr(line,index(line,"=")+1); gsub(/^[ \t]+|[ \t]+$/, "", value)
+            if (key in seen) next
+            seen[key]=1
+            if (key=="WRITE_LOG" || key=="VIBRATE" || key=="MESSAGE" || key=="CHARGE_UNLOCK") {
+                if (value ~ /^[01]$/) old[key]=value
+                else print "旧配置 " key " 无效，使用新版默认值" > report
+            } else if (key=="MAX_SIZE") {
+                if (value ~ /^[0-9]+$/ && length(value)<=10 && value+0<=2147483647) old[key]=sprintf("%.0f",value+0)
+                else print "旧配置 MAX_SIZE 无效，使用新版默认值" > report
+            }
+            next
+        }
+        {
+            key=$0; sub(/=.*/, "", key)
+            if (key in old) print key "=" old[key]
+            else print
+        }
+    ' "$BACKUP_DIR/config.conf" "$MODPATH/res/config.conf" > "$BACKUP_DIR/config.merged" || upgrade_fail "无法合并已有配置"
+    if [ -f "$BACKUP_DIR/config-warnings" ]; then
+        while IFS= read -r warning; do ui_print "  [!] $warning"; done < "$BACKUP_DIR/config-warnings"
+    fi
+    cp "$BACKUP_DIR/config.merged" "$MODPATH/res/config.conf.new" && mv -f "$MODPATH/res/config.conf.new" "$MODPATH/res/config.conf" || upgrade_fail "无法恢复已有配置"
 fi
-
-#配置文件检测
-#if [ -f "/data/adb/modules/module_CDPR/res/config.conf" ]; then
-#    ui_print "[>] 检测到旧配置..."
-#    #ui_print "[+] 是否保留旧配置？"
-#    TIMEOUT=20
-#    reserve=""
-#    ui_print "请20秒内选择是否保留旧配置："
-#    ui_print "音量+：保留"
-#    ui_print "音量-：不保留"
-#    ui_print "超时默认选择保留"
-
-#    start_time=$(date +%s)
-
-#    if command -v getevent >/dev/null 2>&1; then
-#        while [ $(($(date +%s) - start_time)) -lt $TIMEOUT ]; do
-#            key_event=$(getevent -qlc 1 2>/dev/null | awk '/KEY_VOLUME/ {print $3}')
-#            if [ "$key_event" = "KEY_VOLUMEUP" ]; then
-#                reserve=1
-#                break
-#            elif [ "$key_event" = "KEY_VOLUMEDOWN" ]; then
-#               reserve=0
-#               break
-#            fi
-#            sleep 0.1
-#        done
-#    else
-#        echo "警告: getevent 不可用，默认保留"
-#    fi
-
-#    if [ -z "$reserve" ]; then
-#        reserve=1
-#        echo "超时，使用默认选择：保留"
-#    fi
-#    if [ "$reserve" = 1 ]; then
-#        echo "选择结果：保留"
-#    else
-#        echo "选择结果：不保留"
-#    fi
-#    echo ""
-#    sleep 1
-#else
-#    reserve=0
-#fi
-
-#if [ "$reserve" != 1 ]; then
-#    unzip -o "$ZIPFILE" "res/config.conf" -d "$MODPATH" >/dev/null 2>&1
-#fi
-    
+restore_data() {
+    local name="$1" target="$2"
+    [ -f "$BACKUP_DIR/$name" ] || return 0
+    cp -p "$BACKUP_DIR/$name" "$target.new" && mv -f "$target.new" "$target" || upgrade_fail "恢复失败: $target"
+}
+# -f 而非 -s：用户主动清空的列表也必须完整保留。
+restore_data packages.txt "$MODPATH/res/packages.txt"
+restore_data runtime.log "$MODPATH/运行日志.log"
+restore_data charging.log "$MODPATH/充电日志.log"
+# WebUI 进程未必带有 KSU 版本，保留安装时的版本号作为后备。
+printf '%s\n' "${KSU_VER:-未知} (${KSU_VER_CODE:-未知}) / 内核版本码 ${KSU_KERNEL_VER_CODE:-未知}" > "$MODPATH/res/ksu-install.txt"
+# 只清理由本次安装创建且已确认位于专用备份根目录的备份。
+case "$BACKUP_DIR" in "$BACKUP_ROOT"/upgrade.[0-9]*)
+    for backup in config.conf packages.txt runtime.log charging.log config-warnings config.merged; do
+        rm -f "$BACKUP_DIR/$backup"
+    done
+    rmdir "$BACKUP_DIR"
+    ;;
+esac
 
 #权限设置
 set_perm_recursive $MODPATH 0 0 0755 0644
@@ -402,15 +402,17 @@ set_perm $MODPATH/post-fs-data.sh 0 0 0755
 set_perm $MODPATH/uninstall.sh 0 0 0755
 set_perm $MODPATH/scripts/config_helper.sh 0 0 0755
 set_perm $MODPATH/scripts/check_frequency.sh 0 0 0755
+set_perm $MODPATH/scripts/packages.sh 0 0 0755
+set_perm $MODPATH/scripts/process_helper.sh 0 0 0644
+set_perm $MODPATH/scripts/charging.sh 0 0 0644
+set_perm $MODPATH/scripts/feedback.sh 0 0 0755
+[ ! -f "$MODPATH/充电日志.log" ] || set_perm "$MODPATH/充电日志.log" 0 0 0600
 
 ui_print "权限设置完成！"
-ui_print "[ C1.5.2-Preview 更新内容 ]"
-ui_print "  ► 前台检测恢复为 dumpsys"
-ui_print "  ► 日常态内建 read 守值"
-ui_print "  ► 卸载动态恢复频率，不再硬编码设备参数"
-ui_print "  ► 冲突扫描关键词收紧，减少误报"
-ui_print "  ► 修复权限路径、WebUI 一致性等多项缺陷"
+ui_print "[ C1.5.5-Beta 更新内容 ]"
+ui_print "  ► 设置页新增充电时解除限频，默认关闭"
+ui_print "  ► 充电切换保持静默，首页显示充电模式"
+ui_print "  ► 独立记录充电诊断，可在关于页选择邮件反馈"
 ui_print ""
 ui_print "  [✓] 安装完成，重启后生效"
-
 

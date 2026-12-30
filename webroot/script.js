@@ -10,8 +10,12 @@
 
     /* ==================== 常量与工具 ==================== */
     const THEME_KEY = "chenxi.theme";
+    const PAGE_STATE_KEY = "chenxi.page";
     const SETTINGS_KEY = "chenxi.settings.v1";
     const PACKAGES_KEY = "chenxi.packages.v1";
+    const PACKAGE_DRAFT_KEY = "chenxi.packages.draft.v1";
+    const PACKAGE_RESTART_KEY = "chenxi.packages.restart.v2";
+    const RESTART_TIMEOUT = 45000;
     const RING_CIRCUMFERENCE = 2 * Math.PI * 52;
     const REDUCED_MOTION = window.matchMedia("(prefers-reduced-motion: reduce)");
     const DARK_QUERY = window.matchMedia("(prefers-color-scheme: dark)");
@@ -31,9 +35,14 @@
         },
         set(key, value) {
             try {
-                window.localStorage.setItem(key, value);
+                if (value === null) {
+                    window.localStorage.removeItem(key);
+                } else {
+                    window.localStorage.setItem(key, value);
+                }
+                return true;
             } catch (error) {
-                /* 本地存储不可用时静默降级 */
+                return false;
             }
         }
     };
@@ -58,7 +67,7 @@
         midCur: "/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq",
         bigMax: "/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq",
         bigCur: "/sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq",
-        gpuMax: "/sys/class/kgsl/kgsl-3d0/max_gpuclk",
+        gpuMax: "/sys/class/kgsl/kgsl-3d0/gmu/dcvs/aggregated_max_gpuclk",
         gpuCur: "/sys/class/kgsl/kgsl-3d0/gpuclk"
     };
 
@@ -89,7 +98,7 @@
 
     let callbackSeq = 0;
 
-    // timeoutMs <= 0 表示不设超时（写入类不可重放操作不套超时）。
+    // timeoutMs <= 0 表示不设超时。包名保存超时只读回核对，不重发写入。
     // 宿主可能完全不回调：SukiSU 新版把 exec 改成协程，页面未就绪或协程被取消时静默丢弃命令，
     // 因此读操作必须能超时返回，否则调用方的 refreshing 锁永远不会释放。
     function execShell(cmd, timeoutMs = 0) {
@@ -154,9 +163,21 @@
     // 一次 exec 读多个文件：SukiSU 的 exec 是并发协程，首屏一次发 9 个请求容易撞上回调丢失，
     // 合并成一条命令后只剩 1 次桥接。分段标记带随机后缀，避免文件内容恰好以标记开头导致错位；
     // 每段前先 echo 一个空行，防止上一个文件末尾无换行时把标记粘到内容后面。
-    async function readFiles(paths, timeoutMs = 0) {
+    async function readSnapshotFiles(paths, timeoutMs = 0) {
         const marker = "__cx" + Math.random().toString(36).slice(2, 10) + "__";
-        const cmd = paths
+        // 与其他文件共用一次桥接。只认完整的脚本参数，避免进程号复用误报。
+        const cmd = `d='${MODULE_DIR}'; p=''; status=unknown
+if [ -r '${PID_FILE}' ]; then
+    read -r p < '${PID_FILE}'
+    case "$p" in ''|*[!0-9]*|0|1) ;;
+        *) if [ ! -d "/proc/$p" ]; then status=stopped
+           elif args=$(tr '\\000' '\\n' < "/proc/$p/cmdline" 2>/dev/null); then
+               if printf '%s\\n' "$args" | grep -Fxq -- "$d/main.sh"; then status=running; else status=stopped; fi
+           fi ;;
+    esac
+elif [ -x "$d/res" ] && [ ! -e '${PID_FILE}' ]; then status=stopped; fi
+echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
+` + paths
             .map((path) => `echo ''; echo '${marker}${path}'; cat '${path}' 2>/dev/null`)
             .join("; ");
         const result = await execShell(cmd, timeoutMs);
@@ -175,7 +196,7 @@
         });
 
         const files = {};
-        paths.forEach((path) => {
+        [PID_FILE, ...paths].forEach((path) => {
             files[path] = (sections[path] || []).join("\n").trim();
         });
 
@@ -217,7 +238,7 @@
     function errorSnapshot() {
         // 无 root 或读取失败的统一降级快照。
         return {
-            service: { running: false, pid: "—" },
+            service: { running: null, pid: "—" },
             games: { count: 0 },
             mode: { ...MODE_PRESETS.error },
             cpu: {
@@ -261,21 +282,12 @@
         return btoa(binary);
     }
 
-    async function safeWriteFile(path, text) {
-        // base64 旁路防命令注入：字符集 [A-Za-z0-9+/=] 全在单引号安全集内。
-        const b64 = utf8ToBase64(text);
-        const r = await execShell(`echo '${b64}' | base64 -d > '${path}'`);
-        if (r.code !== 0) {
-            throw new Error(r.err || "write_failed");
-        }
-    }
-
     /* ==================== 快照数据结构 ====================
        fetchSnapshot 返回结构固定如下：
        {
          service: { running, pid },
          games:   { count },
-         mode:    { id: "daily" | "game" | "error", name, desc, badge },
+         mode:    { id: "daily" | "game" | "charging" | "error", name, desc, badge },
          cpu:     { mid: { percent, cur, max, unit }, big: { ... } },
          gpu:     { percent, cur, max, unit }
        }
@@ -292,7 +304,13 @@
             id: "game",
             name: "游戏模式",
             desc: "限频已解除",
-            badge: "已解除"
+            badge: "系统接管"
+        },
+        charging: {
+            id: "charging",
+            name: "充电模式",
+            desc: "限频已解除",
+            badge: "系统接管"
         },
         error: {
             id: "error",
@@ -302,15 +320,19 @@
         }
     };
 
-    function verifyPidAlive(pid, timeoutMs = 0) {
-        // const pidStr = String(pid);
-        return new Promise((resolve) => {
-            execShell(`kill -0 '${pid}' 2>/dev/null && echo ok || echo dead`, timeoutMs).then(
-                (r) => {
-                    resolve((r.out || "").includes("ok"));
-                }
-            );
-        });
+    function resolveMode(running, state) {
+        if (running === false) return { id: "error", name: "服务未运行", desc: "当前模式不可用", badge: "已停止" };
+        if (!running) return MODE_PRESETS.error;
+        switch (state) {
+            case "normal": return MODE_PRESETS.daily;
+            case "game": return MODE_PRESETS.game;
+            case "charging": return MODE_PRESETS.charging;
+            case "game_unconfirmed":
+            case "charging_unconfirmed":
+                return { id: "error", name: state.startsWith("charging") ? "充电模式" : "游戏模式",
+                    desc: "部分频率节点操作失败", badge: "解除未确认" };
+            default: return { id: "error", name: "模式未知", desc: "等待有效的模式记录", badge: "未确认" };
+        }
     }
 
     const dataSource = {
@@ -324,10 +346,9 @@
             const timeoutMs = options.initial ? 8000 : 5000;
 
             try {
-                const { files, code, err } = await readFiles(
+                const { files, code, err } = await readSnapshotFiles(
                     [
                         STATE_FILE,
-                        PID_FILE,
                         GAMES_FILE,
                         SYSFS.midMax,
                         SYSFS.midCur,
@@ -342,26 +363,10 @@
                 // 宿主丢回调不会抛异常，只能靠返回的 code/err 判断。
                 const timedOut = code !== 0 && err === "timeout";
 
-                // 模式判定：只看 current_state 文件内容。
-                const state = files[STATE_FILE];
-                let mode;
-                if (state === "game") {
-                    mode = MODE_PRESETS.game;
-                } else if (state) {
-                    mode = MODE_PRESETS.daily;
-                } else {
-                    mode = MODE_PRESETS.error;
-                }
-
-                // PID：读文件后 kill -0 二次校验进程存活。
-                const pidNum = Number.parseInt(files[PID_FILE], 10);
-                let service = { running: false, pid: "—" };
-                if (Number.isFinite(pidNum) && pidNum > 0) {
-                    const alive = await verifyPidAlive(pidNum, timeoutMs);
-                    service = alive
-                        ? { running: true, pid: pidNum }
-                        : { running: false, pid: "—" };
-                }
+                const status = timedOut ? "" : files[PID_FILE];
+                const pid = /^running ([1-9]\d*)$/.exec(status)?.[1];
+                const service = { running: pid ? true : /^stopped( |$)/.test(status) ? false : null, pid: pid || "—" };
+                const mode = resolveMode(service.running, files[STATE_FILE]);
 
                 return {
                     service,
@@ -436,24 +441,112 @@
             }).length;
     }
 
+    const PACKAGE_HELPER = MODULE_DIR + "/scripts/packages.sh";
+    const RESTART_TOKEN_RE = /^(none|[0-9]+:[0-9]*)$/;
     const packageStore = {
         async fetchPackages() {
             if (!hasRoot()) {
-                // 无 root 降级：优先 localStorage，再 mock，便于开发预览。
-                const cached = safeStorage.get(PACKAGES_KEY);
-                return cached !== null ? cached : buildMockPackageText();
+                return { text: safeStorage.get(PACKAGES_KEY) ?? buildMockPackageText() };
             }
-            const r = await execShell(`cat '${GAMES_FILE}' 2>/dev/null`, 5000);
-            // 即使为空也返回空串，由 UI 显示空列表（不回退 mock 以免混淆真实状态）。
-            return r.out || "";
+            const r = await execShell(`sh '${PACKAGE_HELPER}' read`, 5000);
+            const match = /^([A-Za-z0-9+/=\s]*)\.$/.exec(r.out.trim());
+            if (r.code !== 0 || !match) {
+                throw new Error(r.err || "read_failed");
+            }
+            // Base64 只承载完整文件字节，允许空列表、结尾换行及中文注释。
+            const encoded = match[1].replace(/\s/g, "");
+            const bytes = Uint8Array.from(atob(encoded), ch => ch.charCodeAt(0));
+            return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes) };
         },
-        async savePackages(text) {
+        async save(text) {
             if (!hasRoot()) {
-                safeStorage.set(PACKAGES_KEY, text);
-                return;
+                if (safeStorage.set(PACKAGES_KEY, text)) {
+                    return { state: "preview" };
+                }
+                throw new Error("preview_storage_failed");
             }
-            // base64 旁路写文件；守护进程自动监控文件变化重载，无需额外命令。
-            await safeWriteFile(GAMES_FILE, text);
+            const r = await execShell(
+                `sh '${PACKAGE_HELPER}' save '${utf8ToBase64(text)}'`,
+                10000
+            );
+            if (r.code === 0 && r.out.trim() === "saved") {
+                return { state: "saved" };
+            }
+            // 超时或回调丢失时命令可能已写完；只读回核对，绝不盲目重写或重启。
+            try {
+                const stored = await this.fetchPackages();
+                if (stored.text === text) {
+                    return { state: "saved", recovered: true };
+                }
+            } catch (error) {
+                /* 下面按原始保存错误反馈 */
+            }
+            if (r.out.trim() === "verify_failed") {
+                throw new Error("verify_failed");
+            }
+            if (r.out.trim() === "stopping") {
+                throw new Error("stopping");
+            }
+            throw new Error(r.err || "save_failed");
+        },
+        async prepareRestart() {
+            if (!hasRoot()) {
+                throw new Error("no_service");
+            }
+            // 只读操作：绝不终止主进程，因此先拿到确定基线再进入真正的停止步骤。
+            const r = await execShell(`sh '${PACKAGE_HELPER}' restart-prepare`, 6000);
+            const parts = r.out.trim().split(/\s+/);
+            if (r.code !== 0) {
+                throw new Error(r.err || "prepare_failed");
+            }
+            if (parts.length === 2 && parts[1] && RESTART_TOKEN_RE.test(parts[1])) {
+                if (parts[0] === "ready") {
+                    return { state: "pending", baseline: parts[1] };
+                }
+                if (parts[0] === "service_inactive") {
+                    return { state: "service_inactive", baseline: parts[1] };
+                }
+            }
+            throw new Error(parts[0] || "prepare_failed");
+        },
+        async restart(baseline) {
+            if (!hasRoot()) {
+                throw new Error("no_service");
+            }
+            if (!RESTART_TOKEN_RE.test(baseline)) {
+                throw new Error("invalid_restart_state");
+            }
+            const r = await execShell(`sh '${PACKAGE_HELPER}' restart '${baseline}'`, 20000);
+            const out = r.out.trim();
+            if (r.code !== 0) {
+                throw new Error(r.err || "restart_failed");
+            }
+            if (out === "ok" || out === "busy") {
+                return { state: "pending", baseline };
+            }
+            if (out === "service_inactive") {
+                return { state: "service_inactive", baseline };
+            }
+            throw new Error(out || "restart_failed");
+        },
+        async status(baseline) {
+            if (!hasRoot()) {
+                throw new Error("no_service");
+            }
+            if (!RESTART_TOKEN_RE.test(baseline)) {
+                throw new Error("invalid_restart_state");
+            }
+            const r = await execShell(`sh '${PACKAGE_HELPER}' status '${baseline}'`, 5000);
+            const parts = r.out.trim().split(/\s+/);
+            if (r.code === 0 && parts.length === 2 && parts[0] === "running" &&
+                /^[0-9]+:[0-9]*$/.test(parts[1])) {
+                return { state: "running", token: parts[1] };
+            }
+            if (r.code === 0 && parts.length === 1 &&
+                (parts[0] === "old" || parts[0] === "stopped")) {
+                return { state: parts[0] };
+            }
+            throw new Error(r.err || "status_failed");
         }
     };
 
@@ -556,20 +649,20 @@
 
         pidValue.textContent = snapshot.service?.pid ?? "—";
 
-        // 服务状态跟随 PID 校验结果：运行中 / 未运行。
+        // 服务身份未确认时不采信残留的模式文件。
         const serviceCard = $("#serviceCard");
         const serviceTitle = $("#serviceStatusTitle");
-        const serviceRunning = Boolean(snapshot.service?.running);
+        const serviceRunning = snapshot.service?.running;
+        const statusText = serviceRunning ? "服务运行中" : serviceRunning === false ? "服务未运行" : "状态未确认";
         if (serviceTitle) {
-            serviceTitle.textContent = serviceRunning
-                ? "服务运行中"
-                : "服务未运行";
+            serviceTitle.textContent = statusText;
         }
         if (serviceCard) {
             serviceCard.classList.toggle("is-stopped", !serviceRunning);
+            serviceCard.classList.toggle("is-unknown", serviceRunning == null);
             serviceCard.setAttribute(
                 "aria-label",
-                `${serviceRunning ? "服务运行中" : "服务未运行"}，PID ${
+                `${statusText}，PID ${
                     snapshot.service?.pid ?? "—"
                 }`
             );
@@ -584,7 +677,7 @@
             duration: countDuration
         });
 
-        const mode = snapshot.mode || MODE_PRESETS.daily;
+        const mode = snapshot.mode || MODE_PRESETS.error;
         const modeBanner = $("#modeBanner");
         const modeName = $("#modeName");
         const modeDesc = $("#modeDesc");
@@ -741,12 +834,29 @@
     /* ==================== 主题 ==================== */
     let themePreference = "auto";
     const themeMeta = document.querySelector('meta[name="theme-color"]');
+    const themeToggle = $("#themeToggle");
+    const themeFollowToggle = $("#themeFollowToggle");
 
     function resolveTheme(preference) {
         if (preference === "auto") {
             return DARK_QUERY.matches ? "dark" : "light";
         }
         return preference;
+    }
+
+    // 同步标题栏图标、无障碍标签与设置页“跟随系统”开关。
+    function syncThemeControls() {
+        const resolved = resolveTheme(themePreference);
+        const next = resolved === "dark" ? "light" : "dark";
+        const label = `切换到${next === "dark" ? "暗色" : "亮色"}模式`;
+
+        if (themeFollowToggle) {
+            themeFollowToggle.checked = themePreference === "auto";
+        }
+        if (themeToggle) {
+            themeToggle.setAttribute("aria-label", label);
+            themeToggle.setAttribute("title", label);
+        }
     }
 
     function paintTheme(preference, { persist = false } = {}) {
@@ -758,13 +868,10 @@
             document.documentElement.setAttribute("data-theme", preference);
         }
 
-        $$("[data-theme-choice]").forEach((button) => {
-            const active = button.dataset.themeChoice === preference;
-            button.classList.toggle("is-active", active);
-            button.setAttribute("aria-pressed", active ? "true" : "false");
-        });
-
         const resolved = resolveTheme(preference);
+        document.documentElement.setAttribute("data-resolved-theme", resolved);
+        syncThemeControls();
+
         if (themeMeta) {
             themeMeta.setAttribute("content", resolved === "dark" ? "#0f172a" : "#f5f7fa");
         }
@@ -774,17 +881,49 @@
         }
     }
 
+    // 按钮局部动画：图标旋转/缩放，按钮轻微回弹；页面颜色由原有 CSS 过渡完成。
+    let themeToggleTimer = 0;
+    function playThemeToggleAnimation(button) {
+        if (!button || REDUCED_MOTION.matches
+            || document.documentElement.classList.contains("no-motion")) {
+            return;
+        }
+        button.classList.remove("is-switching");
+        void button.offsetWidth;
+        button.classList.add("is-switching");
+        window.clearTimeout(themeToggleTimer);
+        themeToggleTimer = window.setTimeout(() => {
+            button.classList.remove("is-switching");
+        }, 360);
+    }
+
     function initTheme() {
         const stored = safeStorage.get(THEME_KEY);
         const preference = stored === "light" || stored === "dark" ? stored : "auto";
         paintTheme(preference);
 
-        $$("[data-theme-choice]").forEach((button) => {
-            button.addEventListener("click", () => {
-                paintTheme(button.dataset.themeChoice, { persist: true });
+        if (themeToggle) {
+            themeToggle.addEventListener("click", (event) => {
+                const resolved = resolveTheme(themePreference);
+                paintTheme(resolved === "dark" ? "light" : "dark", { persist: true });
+                playThemeToggleAnimation(themeToggle);
+
+                const rect = themeToggle.getBoundingClientRect();
+                spawnRipple(themeToggle, {
+                    clientX: event.clientX || rect.left + rect.width / 2,
+                    clientY: event.clientY || rect.top + rect.height / 2
+                });
                 haptic(6);
             });
-        });
+        }
+
+        if (themeFollowToggle) {
+            themeFollowToggle.addEventListener("change", () => {
+                // 开启跟随系统；关闭则停留在当前系统主题并转为自定义。
+                paintTheme(themeFollowToggle.checked ? "auto" : resolveTheme("auto"), { persist: true });
+                haptic(6);
+            });
+        }
 
         const onSystemThemeChange = () => {
             if (themePreference === "auto") {
@@ -800,11 +939,25 @@
     }
 
     /* ==================== 页面切换 ==================== */
-    function switchPage(pageName, { feedback = true } = {}) {
+    // 写入一条页面历史记录，让 WebView 的返回键 / 侧滑返回可以回到上一页。
+    function pushPageHistory(pageName) {
+        if (typeof window.history?.pushState !== "function") {
+            return;
+        }
+        try {
+            window.history.pushState({ [PAGE_STATE_KEY]: pageName }, "", `#${pageName}`);
+        } catch (error) {
+            /* 历史记录不可用时退化为普通页面切换 */
+        }
+    }
+
+    function switchPage(pageName, { feedback = true, recordHistory = false } = {}) {
         const target = $(`#page-${pageName}`);
         if (!target) {
             return;
         }
+
+        closeRestartDialog({ restoreFocus: false });
 
         $$(".page").forEach((page) => {
             page.classList.toggle("is-active", page === target);
@@ -830,6 +983,10 @@
             top: 0,
             behavior: REDUCED_MOTION.matches ? "auto" : "smooth"
         });
+
+        if (recordHistory) {
+            pushPageHistory(pageName);
+        }
     }
 
     function initNavigation() {
@@ -866,12 +1023,12 @@
 
     /* ==================== 提示与触感 ==================== */
     let toastTimer = 0;
+    let reloadDialogReturnFocus = null;
 
     function showToast(message) {
+        // 设置中的 MESSAGE 开关只对应模式切换通知；界面操作结果反馈必须始终可见。
         const toast = $("#toast");
-        const messageToggle = $("#messageToggle");
-
-        if (!toast || (messageToggle && !messageToggle.checked)) {
+        if (!toast) {
             return;
         }
 
@@ -894,8 +1051,127 @@
         }
     }
 
+    // 反馈只在主动点击时读取，预览和附件使用相同快照，不在网页中持久化。
+    function initFeedback() {
+        const card = $("#betaFeedback");
+        const dialog = $("#feedbackDialog");
+        const button = $("#feedbackCompose");
+        const status = $("#feedbackStatus");
+        const details = $("#feedbackDetails");
+        const preview = $("#feedbackPreview");
+        const include = $("#includeChargeLog");
+        const client = $("#mailClient");
+        const helper = `sh '${MODULE_DIR}/scripts/feedback.sh'`;
+        const version = $("#moduleVersion").textContent;
+        const subject = `晨夕敛光 ${version} 充电反馈`;
+        let session = 0;
+        let header = "";
+        let log = "";
+
+        function updatePreview() {
+            client.hidden = !include.checked || !client.options.length;
+            preview.textContent = header + (include.checked ? "\n\n充电日志（节点原始值，? 表示未读取到）\n" + log : "");
+        }
+        include.addEventListener("change", () => {
+            updatePreview();
+            status.textContent = include.checked
+                ? client.options.length ? "发送前请确认邮件中已带上附件。" : "将导出文件供手动添加。"
+                : "仅在正文中填写版本信息，不导出日志。";
+        });
+        $("#feedbackClose").addEventListener("click", () => dialog.close());
+        dialog.addEventListener("close", () => {
+            session++;
+            header = log = preview.textContent = "";
+            client.replaceChildren();
+        });
+        card.addEventListener("click", async (event) => {
+            if (!dialog.showModal) return; // 旧版 WebView 仍可使用原生 mailto 链接。
+            event.preventDefault();
+            if (dialog.open) return;
+            const token = ++session;
+            button.disabled = true;
+            include.disabled = client.disabled = false;
+            include.checked = details.open = false;
+            details.hidden = $("#attachmentOptions").hidden = true;
+            status.textContent = "正在准备预览…";
+            dialog.showModal();
+            const data = await execShell(`${helper} preview`, 8000);
+            if (token !== session || !dialog.open) return;
+            const parts = data.out.replace(/\r/g, "").trim().split(/^---(?:MAIL|CHARGE|END)---$/m);
+            const ready = data.code === 0 && parts.length === 4 && parts[3] === "";
+            header = `晨夕敛光  ${version}  ${$("#buildTime").textContent}\n` +
+                (ready ? parts[0].trim() : "KernelSU 与系统版本未读取到");
+            log = ready ? parts[2].trim() : "";
+            if (log) {
+                for (const pkg of parts[1].trim().split("\n")) {
+                    if (/^[A-Za-z][A-Za-z0-9_.]+$/.test(pkg)) client.add(new Option(pkg, pkg));
+                }
+                if (client.options.length > 1) {
+                    client.add(new Option("选择邮件应用", "", true, true), 0);
+                }
+                include.checked = true;
+                $("#attachmentOptions").hidden = false;
+                status.textContent = client.options.length ? "发送前请确认邮件中已带上附件。" : "未找到支持附件的邮件应用，将导出文件供手动添加。";
+            } else {
+                status.textContent = ready ? "暂无充电日志，可直接反馈。" : "诊断读取失败，仍可打开邮件。";
+            }
+            updatePreview();
+            details.hidden = button.disabled = false;
+        });
+
+        button.addEventListener("click", async () => {
+            const token = session;
+            if (include.checked && client.options.length && !client.value) {
+                status.textContent = "请选择要接收附件的邮件应用。";
+                client.focus();
+                return;
+            }
+            const body = "问题描述及复现步骤\n\n\n" + header;
+            button.disabled = include.disabled = client.disabled = true;
+            status.textContent = "正在打开邮件…";
+            try {
+                let note = "";
+                if (include.checked && log) {
+                    const pkg = client.value || "manual";
+                    if (!/^[A-Za-z][A-Za-z0-9_.]+$/.test(pkg)) return;
+                    const result = await execShell(
+                        `${helper} compose '${pkg}' '${utf8ToBase64(body)}' '${utf8ToBase64(preview.textContent)}'`, 15000);
+                    if (session !== token || !dialog.open) return;
+                    const file = /^exported=(CDPR-charging-[0-9-]+\.txt)$/m.exec(result.out)?.[1];
+                    if (result.err === "timeout") {
+                        status.textContent = "打开结果未确认，请先检查邮件草稿和下载目录。";
+                        return;
+                    }
+                    if (file && result.code === 0 && /^opened$/m.test(result.out)) {
+                        status.textContent = `请核对收件人和附件。如有缺失，可手动添加 Download/${file}。`;
+                        return;
+                    }
+                    note = file ? `请手动添加附件 Download/${file}。` : "未能导出附件，可从预览复制诊断内容。";
+                }
+                // SENDTO 只打开邮件草稿。URI 中的内容独立编码，不把原始设备输出拼入命令。
+                const encode = value => encodeURIComponent(value).replace(/'/g, "%27");
+                status.textContent = note || "正在打开邮件…";
+                const link = `mailto:feedback@322409.xyz?subject=${encode(subject)}&body=${encode(body)}`;
+                if (!hasRoot()) {
+                    status.textContent = "请在邮件应用中确认发送。";
+                    window.location.href = link;
+                    return;
+                }
+                const result = await execShell(`am start --user current -a android.intent.action.SENDTO -d '${link}'`, 6000);
+                if (token !== session) return;
+                const ok = !result.code && !/Error|Exception|unable to resolve/i.test(result.out + result.err);
+                status.textContent = note + (ok ? "请在邮件应用中确认发送。" : "未能确认邮件应用已打开，可复制地址与预览内容。");
+            } catch {
+                status.textContent = "准备失败，请复制地址与预览内容手动反馈。";
+            } finally {
+                if (token === session) button.disabled = include.disabled = client.disabled = false;
+            }
+        });
+    }
+
     /* ==================== 设置页交互 ==================== */
     const DEFAULT_SETTINGS = {
+        charge: false,
         vibrate: true,
         message: true,
         log: true,
@@ -927,8 +1203,11 @@
         try {
             const r = await execShell(`cat '${CONFIG_FILE}' 2>/dev/null`, 5000);
             const cfg = parseConfig(r.out);
+            if (r.code !== 0 || ![cfg.WRITE_LOG, cfg.MESSAGE, cfg.VIBRATE, cfg.CHARGE_UNLOCK ?? "0"].every(v => /^[01]$/.test(v))
+                || !/^\d{1,10}$/.test(cfg.MAX_SIZE) || Number(cfg.MAX_SIZE) > 2147483647) return null;
             const maxSize = Number.parseInt(cfg.MAX_SIZE || "0", 10) || 0;
             return {
+                charge: cfg.CHARGE_UNLOCK === "1",
                 vibrate: cfg.VIBRATE !== "0",
                 message: cfg.MESSAGE !== "0",
                 log: cfg.WRITE_LOG !== "0",
@@ -936,7 +1215,7 @@
                 cleanSize: maxSize
             };
         } catch (error) {
-            return { ...DEFAULT_SETTINGS };
+            return null;
         }
     }
 
@@ -966,6 +1245,7 @@
     }
 
     function applySettings(settings) {
+        $("#chargeToggle").checked = settings.charge === true;
         const vibrateToggle = $("#vibrateToggle");
         const messageToggle = $("#messageToggle");
         const logToggle = $("#logToggle");
@@ -982,6 +1262,7 @@
     }
 
     async function saveSettings(settings) {
+        const charge = settings.charge ? "1" : "0";
         const writeLog = settings.log ? "1" : "0";
         const vibrate = settings.vibrate ? "1" : "0";
         const message = settings.message ? "1" : "0";
@@ -1003,19 +1284,16 @@
                 return;
             }
 
-            const cmds = [
-                `sh '${CONFIG_HELPER}' set WRITE_LOG ${writeLog}`,
-                `sh '${CONFIG_HELPER}' set MAX_SIZE ${maxSize}`,
-                `sh '${CONFIG_HELPER}' set VIBRATE ${vibrate}`,
-                `sh '${CONFIG_HELPER}' set MESSAGE ${message}`
-            ];
-
-            // 串行写入，避免文件锁竞争。
-            for (const cmd of cmds) {
-                const r = await execShell(cmd);
-                if (r.code !== 0) {
-                    haptic(10);
-                    showToast("保存失败：" + (r.err || "未知错误"));
+            if (!/^\d{1,10}$/.test(maxSize) || Number(maxSize) > 2147483647) {
+                showToast("日志阈值超出范围");
+                return;
+            }
+            const r = await execShell(`sh '${CONFIG_HELPER}' save ${writeLog} ${maxSize} ${vibrate} ${message} ${charge}`, 5000);
+            if (r.code !== 0) {
+                const saved = r.err === "timeout" && await readStoredSettings();
+                if (!saved || saved.charge !== settings.charge || saved.log !== settings.log ||
+                    saved.vibrate !== settings.vibrate || saved.message !== settings.message || String(saved.cleanSize) !== maxSize) {
+                    showToast("设置保存未确认，请重新读取后检查");
                     return;
                 }
             }
@@ -1050,7 +1328,7 @@
 
                 // 包名列表：进入子页面，其余保持占位提示。
                 if (action === "packages") {
-                    switchPage("packages");
+                    switchPage("packages", { recordHistory: true });
                     return;
                 }
                 showToast("配置文件编辑将在后端接入后开放");
@@ -1061,6 +1339,7 @@
         if (saveButton) {
             saveButton.addEventListener("click", () => {
                 const settings = {
+                    charge: $("#chargeToggle").checked,
                     vibrate: $("#vibrateToggle")?.checked !== false,
                     message: $("#messageToggle")?.checked !== false,
                     log: $("#logToggle")?.checked !== false,
@@ -1071,12 +1350,14 @@
             });
         }
 
-        // 再异步加载配置并应用。
-        try {
-            applySettings(await readStoredSettings());
-        } catch (error) {
-            applySettings({ ...DEFAULT_SETTINGS });
+        // 首次读取失败时不允许用默认值覆盖已安装的配置。
+        const settings = await readStoredSettings();
+        if (!settings) {
+            $("#settingsHint").textContent = "无法读取有效配置，已暂停保存。请重新打开 WebUI。";
+            return;
         }
+        applySettings(settings);
+        saveButton.disabled = false;
     }
 
     /* ==================== 包名列表子页面 ==================== */
@@ -1106,22 +1387,286 @@
         return count;
     }
 
+    let restartDialogClosing = false;
+    let restartDialogCloseTimer = 0;
+
+    const bannerMessages = {
+        unsaved: "包名列表有未保存的修改",
+        write_failed: "包名写入失败或未确认，未重启服务，草稿已保留",
+        saving: "正在写入包名列表…",
+        pending: "包名已写入，正在重启服务…",
+        success: "服务已重启，新包名已生效",
+        failed: "包名已写入，但服务重启未确认",
+        service_inactive: "包名已写入，服务尚未确认重启生效"
+    };
+
+    function setPkgBanner(state) {
+        const banner = $("#pkgBanner");
+        if (banner.dataset.state === state) {
+            return;
+        }
+        banner.dataset.state = state;
+        $("#pkgBannerLine").textContent = bannerMessages[state] || "";
+        $("#pkgDraftLink").hidden = state !== "unsaved";
+        $("#pkgRetryLink").hidden = state !== "failed" && state !== "service_inactive";
+        banner.hidden = state === "hidden";
+    }
+
+    function openRestartDialog() {
+        const dialog = $("#reloadDialog");
+        if (!dialog || !dialog.hidden || restartDialogClosing) {
+            return;
+        }
+        reloadDialogReturnFocus = document.activeElement;
+        pushPageHistory("restart-dialog");
+        dialog.hidden = false;
+        document.body.classList.add("dialog-open");
+        const cancelButton = $("#reloadCancelBtn");
+        if (cancelButton) {
+            window.setTimeout(() => cancelButton.focus(), 0);
+        }
+    }
+
+    function closeRestartDialog({ restoreFocus = true } = {}) {
+        const dialog = $("#reloadDialog");
+        if (!dialog || dialog.hidden) {
+            return;
+        }
+        dialog.hidden = true;
+        if (window.history.state?.[PAGE_STATE_KEY] === "restart-dialog") {
+            // 在对应 popstate 到达前拦截重复打开或二次处理；800ms 兜底防宿主不发 popstate。
+            window.clearTimeout(restartDialogCloseTimer);
+            restartDialogClosing = true;
+            restartDialogCloseTimer = window.setTimeout(() => {
+                restartDialogClosing = false;
+                restartDialogCloseTimer = 0;
+            }, 800);
+            window.history.back();
+        }
+        document.body.classList.remove("dialog-open");
+        if (restoreFocus && reloadDialogReturnFocus && typeof reloadDialogReturnFocus.focus === "function") {
+            reloadDialogReturnFocus.focus();
+        }
+        reloadDialogReturnFocus = null;
+    }
+
     function initPackages() {
         const editor = $("#pkgEditor");
         if (!editor) {
             return;
         }
 
-        let savedText = ""; // 最近一次保存（或首次加载）的内容，用于判断是否有未保存修改。
+        const saveButton = $("#pkgSaveBtn");
+        const reloadButton = $("#pkgReloadBtn");
+        const addButton = $("#pkgAddBtn");
+        let savedText = null;
+        let draft = safeStorage.get(PACKAGE_DRAFT_KEY);
+        let savingText = null;
+        let writeFailed = false;
+        let restartState = "hidden";
+        let restartTrack = null;
+        let restartTimer = 0;
+        let restartRestored = false;
 
-        const renderText = (text, { animate = true } = {}) => {
-            editor.value = text;
-            savedText = text;
-            const count = updatePkgCount(text, { animate });
-            syncGameCounts(count);
+        function updateActionState() {
+            const busy = savingText !== null || restartState === "pending";
+            saveButton.disabled = busy || savedText === null;
+            reloadButton.disabled = busy;
+        }
+
+        const updateBanner = () => {
+            // 写入失败与进行中的服务状态优先反馈；其余情况及时露出未保存草稿。
+            if (savingText !== null) {
+                setPkgBanner("saving");
+            } else if (writeFailed) {
+                setPkgBanner("write_failed");
+            } else if (restartState === "pending" || restartState === "failed" ||
+                restartState === "service_inactive") {
+                setPkgBanner(restartState);
+            } else if (draft !== null) {
+                setPkgBanner("unsaved");
+            } else {
+                setPkgBanner(restartState);
+            }
         };
 
-        // 快速添加：校验 → 去重 → 追加到编辑区末尾。
+        const syncDraft = () => {
+            const next = editor.value === savedText ? null : editor.value;
+            if (next !== draft) {
+                draft = next;
+                if (!safeStorage.set(PACKAGE_DRAFT_KEY, draft)) {
+                    showToast("无法保存草稿，退出前请先保存包名列表");
+                }
+            }
+            updateBanner();
+        };
+
+        const onListChange = () => {
+            // 用户开始修改草稿后收起上一次写入失败提示，避免遮挡当前编辑状态。
+            writeFailed = false;
+            updatePkgCount(editor.value);
+            syncDraft();
+        };
+
+        // 追踪重启准备阶段取得的明确基线实例，只凭真实守护 + 主进程 PID/starttime 确认成功。
+        function trackRestart(state, track = {}) {
+            window.clearTimeout(restartTimer);
+            restartTimer = 0;
+            restartState = state;
+            if (state === "pending" || state === "failed" || state === "service_inactive") {
+                restartTrack = {
+                    baseline: track.baseline ?? null,
+                    deadline: state === "pending" ? (track.deadline || 0) : 0,
+                    checking: false
+                };
+                safeStorage.set(PACKAGE_RESTART_KEY, JSON.stringify({
+                    state,
+                    baseline: restartTrack.baseline,
+                    deadline: restartTrack.deadline
+                }));
+            } else {
+                restartTrack = null;
+                safeStorage.set(PACKAGE_RESTART_KEY, null);
+            }
+
+            if (state === "success" || state === "failed") {
+                closeRestartDialog({ restoreFocus: false });
+            }
+            updateActionState();
+            updateBanner();
+        }
+
+        async function checkRestart() {
+            const current = restartTrack;
+            if (!current || current.checking || document.hidden) {
+                return;
+            }
+            if (restartState !== "pending" && restartState !== "failed" &&
+                restartState !== "service_inactive") {
+                return;
+            }
+            if (typeof current.baseline !== "string" || !RESTART_TOKEN_RE.test(current.baseline)) {
+                return;
+            }
+
+            window.clearTimeout(restartTimer);
+            restartTimer = 0;
+            current.checking = true;
+            let result = null;
+            try {
+                result = await packageStore.status(current.baseline);
+            } catch (error) {
+                console.warn("查询主进程重启状态失败", error);
+            }
+            if (current !== restartTrack) {
+                return;
+            }
+            current.checking = false;
+
+            if (result?.state === "running" &&
+                (current.baseline === "none" || result.token !== current.baseline)) {
+                trackRestart("success");
+                showToast(draft !== null
+                    ? "服务已重启；当前仍有未保存修改"
+                    : "服务已重启，新包名已生效");
+                return;
+            }
+
+            if (restartState === "pending") {
+                if (Date.now() < current.deadline) {
+                    if (!document.hidden) {
+                        restartTimer = window.setTimeout(checkRestart, 1000);
+                    }
+                } else {
+                    trackRestart("failed", current);
+                    showToast("包名已写入，但服务重启未确认");
+                }
+            } else if (!document.hidden) {
+                // 失败或守护未运行状态低速复核：守护与新实例稍后恢复时自动清掉过期提示。
+                restartTimer = window.setTimeout(checkRestart, 5000);
+            }
+        }
+
+        async function runRestart() {
+            window.clearTimeout(restartTimer);
+            restartState = "pending";
+            restartTrack = null;
+            updateActionState();
+            updateBanner();
+
+            // 第一步只读获取基线；准备失败时主进程未被主动终止，进入可手动重试的失败提示。
+            let prepared;
+            try {
+                prepared = await packageStore.prepareRestart();
+            } catch (error) {
+                console.warn("读取重启基线失败", error);
+                trackRestart("failed", { baseline: null });
+                showToast("包名已写入，但重启请求未发出或未确认");
+                return "failed";
+            }
+
+            if (prepared.state === "service_inactive") {
+                trackRestart("service_inactive", { baseline: prepared.baseline });
+                showToast("包名已写入；守护服务未运行，重启服务或手机后生效");
+                return "service_inactive";
+            }
+
+            // 拿到明确基线后先持久化，即使随后的停止 RPC 超时或 WebUI 退出，也能精确复核。
+            const baseline = prepared.baseline;
+            trackRestart("pending", {
+                baseline,
+                deadline: Date.now() + RESTART_TIMEOUT
+            });
+            try {
+                const result = await packageStore.restart(baseline);
+                if (result.state === "service_inactive") {
+                    trackRestart("service_inactive", { baseline });
+                    showToast("包名已写入；守护服务未运行，重启服务或手机后生效");
+                    return "service_inactive";
+                }
+            } catch (error) {
+                console.warn("请求停止主进程失败", error);
+                trackRestart("failed", { baseline });
+                showToast("包名已写入，但服务重启未确认");
+            }
+            void checkRestart();
+            return restartState;
+        }
+
+        function restoreRestartRecord() {
+            if (restartRestored) {
+                return;
+            }
+            restartRestored = true;
+            const raw = safeStorage.get(PACKAGE_RESTART_KEY);
+            if (raw === null) {
+                return;
+            }
+            let record = null;
+            try {
+                record = JSON.parse(raw);
+            } catch (error) {
+                record = null;
+            }
+            const validPending = record?.state === "pending" &&
+                typeof record.baseline === "string" && RESTART_TOKEN_RE.test(record.baseline) &&
+                typeof record.deadline === "number" && Number.isFinite(record.deadline);
+            const validBaselineOrNull = record.baseline === null ||
+                (typeof record.baseline === "string" && RESTART_TOKEN_RE.test(record.baseline));
+            const validFailed = record?.state === "failed" && validBaselineOrNull;
+            const validInactive = record?.state === "service_inactive" && validBaselineOrNull;
+            if (!validPending && !validFailed && !validInactive) {
+                // 同时清理旧版纯时间戳键值，避免误判。
+                safeStorage.set(PACKAGE_RESTART_KEY, null);
+                return;
+            }
+            trackRestart(record.state, {
+                baseline: record.baseline,
+                deadline: record.deadline
+            });
+            void checkRestart();
+        }
+
         const quickAdd = () => {
             const input = $("#pkgQuickInput");
             if (!input) {
@@ -1149,71 +1694,191 @@
             const trimmedValue = editor.value.replace(/\s+$/, "");
             editor.value = trimmedValue ? `${trimmedValue}\n${name}` : name;
             input.value = "";
-            updatePkgCount(editor.value);
+            onListChange();
             haptic(6);
             showToast(`已添加 ${name}`);
             editor.scrollTop = editor.scrollHeight;
         };
 
-        // 保存：写入 packages.txt，守护进程自动监控重载。
-        const saveAndReload = async () => {
-            const button = $("#pkgSaveBtn");
-            button.disabled = true;
+        const savePackages = async () => {
+            if (savingText !== null || restartState === "pending" || editor.readOnly) {
+                return;
+            }
+            if (editor.value === savedText) {
+                showToast("未发生改动");
+                return;
+            }
+
+            const text = editor.value;
+            savingText = text;
+            writeFailed = false;
+            updateActionState();
+            updateBanner();
             try {
-                await packageStore.savePackages(editor.value);
-                savedText = editor.value;
-                syncGameCounts(countPackages(editor.value));
+                const result = await packageStore.save(text);
+                savedText = text;
+                savingText = null;
+                writeFailed = false;
+                syncDraft();
+                syncGameCounts(countPackages(text));
                 haptic(10);
-                showToast("已保存");
+                if (result.state === "preview") {
+                    showToast("已保存（本地预览）");
+                } else {
+                    await runRestart();
+                }
             } catch (error) {
                 console.error("保存包名列表失败", error);
-                showToast("保存失败，请稍后再试");
+                writeFailed = true;
+                if (error.message === "stopping") {
+                    showToast("模块正在停止或卸载，未重启服务，草稿已保留");
+                } else if (error.message === "verify_failed") {
+                    showToast("文件被其他修改覆盖，未重启服务；草稿已保留，请核对");
+                } else {
+                    showToast("保存失败或未确认，未重启服务，草稿已保留");
+                }
             } finally {
-                button.disabled = false;
+                savingText = null;
+                updateActionState();
+                syncDraft();
             }
         };
 
-        // 重新加载：放弃未保存的修改，恢复到最近保存的内容。
-        const reload = async () => {
-            const button = $("#pkgReloadBtn");
-            button.disabled = true;
+        // 首次打开恢复草稿，手动重新读取成功才放弃草稿。手动重新读取不会替代服务重启。
+        const loadPackages = async (initial = false) => {
+            if (!initial && (savingText !== null || restartState === "pending")) {
+                return;
+            }
+            saveButton.disabled = reloadButton.disabled = true;
+            editor.readOnly = addButton.disabled = true;
             try {
-                const text = await packageStore.fetchPackages();
-                renderText(text);
-                haptic(6);
-                showToast("已重新加载");
+                const { text } = await packageStore.fetchPackages();
+                writeFailed = false;
+                const restoreDraft = savedText === null && draft !== null;
+                savedText = text.replace(/\r\n?/g, "\n");
+                editor.value = restoreDraft ? draft : savedText;
+                syncDraft();
+                updatePkgCount(editor.value, { animate: !initial });
+                syncGameCounts(countPackages(savedText));
+                if (!restartRestored) {
+                    restoreRestartRecord();
+                }
+                if (!initial) {
+                    haptic(6);
+                    showToast(restoreDraft ? "已恢复未保存的草稿" : "已重新读取文件（未重启服务）");
+                }
             } catch (error) {
                 console.error("读取包名列表失败", error);
-                showToast("读取失败，请稍后再试");
+                showToast("包名列表读取失败，请重新读取");
             } finally {
-                button.disabled = false;
+                editor.readOnly = addButton.disabled = savedText === null;
+                updateActionState();
             }
         };
 
-        $("#pkgAddBtn")?.addEventListener("click", quickAdd);
+        const retryRestart = async () => {
+            if ((restartState !== "failed" && restartState !== "service_inactive") ||
+                savingText !== null) {
+                return;
+            }
+            closeRestartDialog({ restoreFocus: false });
+            // 只终止当前主进程并等待守护重启，不重写 packages.txt。
+            await runRestart();
+        };
+
+        addButton.addEventListener("click", quickAdd);
         $("#pkgQuickInput")?.addEventListener("keydown", (event) => {
-            if (event.key === "Enter") {
+            if (event.key === "Enter" && !editor.readOnly) {
                 event.preventDefault();
                 quickAdd();
             }
         });
-        $("#pkgSaveBtn")?.addEventListener("click", saveAndReload);
-        $("#pkgReloadBtn")?.addEventListener("click", reload);
-        editor.addEventListener("input", () => updatePkgCount(editor.value));
+        saveButton.addEventListener("click", savePackages);
+        reloadButton.addEventListener("click", () => loadPackages());
 
-        // 返回设置页；有未保存修改时先提示确认。
-        $("#pkgBackBtn")?.addEventListener("click", () => {
-            if (editor.value !== savedText) {
-                showToast("有未保存的修改，请先保存或重新加载");
-                return;
-            }
-            haptic(5);
-            switchPage("settings");
+        $("#pkgDraftLink").addEventListener("click", () => {
+            switchPage("packages", { recordHistory: true });
         });
 
-        // 首次进入填充数据。
-        packageStore.fetchPackages().then((text) => renderText(text, { animate: false }))
-            .catch(() => renderText(buildMockPackageText(), { animate: false }));
+        $("#pkgRetryLink")?.addEventListener("click", () => {
+            if (restartState !== "failed" && restartState !== "service_inactive") {
+                return;
+            }
+            haptic(6);
+            openRestartDialog();
+        });
+        $("#reloadCancelBtn")?.addEventListener("click", () => closeRestartDialog());
+        $("#reloadConfirmBtn")?.addEventListener("click", retryRestart);
+        $("#reloadDialog")?.addEventListener("click", (event) => {
+            if (event.target === event.currentTarget) {
+                closeRestartDialog();
+            }
+        });
+        document.addEventListener("keydown", (event) => {
+            const dialog = $("#reloadDialog");
+            if (!dialog || dialog.hidden) {
+                return;
+            }
+            if (event.key === "Escape") {
+                event.preventDefault();
+                closeRestartDialog();
+                return;
+            }
+            if (event.key !== "Tab") {
+                return;
+            }
+            const focusable = $$("button:not(:disabled)", dialog);
+            if (!focusable.length) {
+                return;
+            }
+            const first = focusable[0];
+            const last = focusable[focusable.length - 1];
+            if (event.shiftKey && document.activeElement === first) {
+                event.preventDefault();
+                last.focus();
+            } else if (!event.shiftKey && document.activeElement === last) {
+                event.preventDefault();
+                first.focus();
+            }
+        });
+
+        editor.addEventListener("input", onListChange);
+
+        // 草稿随编辑保存，侧滑和页内返回都可直接回到设置页。
+        const backToSettings = () => {
+            haptic(5);
+            const state = window.history.state;
+            if (state && state[PAGE_STATE_KEY] === "packages") {
+                window.history.back();
+            } else {
+                switchPage("settings");
+            }
+        };
+
+        $("#pkgBackBtn")?.addEventListener("click", backToSettings);
+
+        window.addEventListener("popstate", (event) => {
+            if (restartDialogClosing) {
+                // 消费主动回退对应的 popstate，但仍继续执行底部页面/历史一致性校正。
+                restartDialogClosing = false;
+                window.clearTimeout(restartDialogCloseTimer);
+                restartDialogCloseTimer = 0;
+            } else if (!$("#reloadDialog").hidden) {
+                closeRestartDialog();
+                return;
+            }
+            if ($("#page-packages").classList.contains("is-active") && event.state?.[PAGE_STATE_KEY] !== "packages") {
+                switchPage("settings", { feedback: false });
+            }
+        });
+
+        if (draft !== null) {
+            editor.value = draft;
+            updatePkgCount(draft, { animate: false });
+        }
+        updateBanner();
+        loadPackages(true);
+        document.addEventListener("visibilitychange", checkRestart);
     }
 
     /* ==================== 初始化 ==================== */
@@ -1233,6 +1898,7 @@
         initNavigation();
         initRipples();
         initSettings();
+        initFeedback();
         initPackages();
 
         const refreshButton = $("#refreshBtn");
@@ -1244,9 +1910,11 @@
         refreshData({ initial: true });
 
         // 自动刷新（?static=1 时关闭，与静态预览语义一致）。
+        document.documentElement.classList.toggle("page-hidden", document.hidden);
         if (!staticMode) {
             startAutoRefresh();
             document.addEventListener("visibilitychange", () => {
+                document.documentElement.classList.toggle("page-hidden", document.hidden);
                 if (document.hidden) {
                     stopAutoRefresh();
                 } else {
@@ -1258,7 +1926,10 @@
         // 支持 ?page=settings / ?page=about / ?page=packages 直接打开指定页面。
         const requestedPage = params.get("page");
         if (requestedPage && $(`#page-${requestedPage}`)) {
-            switchPage(requestedPage, { feedback: false });
+            switchPage(requestedPage, {
+                feedback: false,
+                recordHistory: requestedPage === "packages"
+            });
         }
 
         // 便于后续接入后端时复用。

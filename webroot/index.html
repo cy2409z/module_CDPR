@@ -13,6 +13,11 @@
             if (savedTheme === "light" || savedTheme === "dark") {
                 document.documentElement.setAttribute("data-theme", savedTheme);
             }
+            // 记录解析后的实际主题，供标题栏太阳/月亮图标在脚本加载前正确显示。
+            var resolvedTheme = savedTheme === "light" || savedTheme === "dark"
+                ? savedTheme
+                : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+            document.documentElement.setAttribute("data-resolved-theme", resolvedTheme);
             // 截图 / 低性能预览可使用 ?static=1 关闭动效。
             if (new URLSearchParams(window.location.search).has("static")) {
                 document.documentElement.classList.add("no-motion");
@@ -27,13 +32,31 @@
     <!-- ==================== 全局固定标题栏 ==================== -->
     <header class="topbar" role="banner">
         <div class="topbar-inner">
-            <h1 class="topbar-title">晨夕敛光 - 骁龙8Gen5限频</h1>
-            <p class="topbar-version">版本：<strong>C1.5.2-Preview</strong></p>
+            <div class="topbar-copy">
+                <h1 class="topbar-title">晨夕敛光 - 骁龙8Gen5限频</h1>
+                <p class="topbar-version">版本：<strong>C1.5.5-Beta</strong></p>
+            </div>
+            <button class="theme-toggle" id="themeToggle" type="button" aria-label="切换到暗色模式" title="切换到暗色模式">
+                <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="4.2"/>
+                    <path d="M12 2.8v2.2M12 19v2.2M2.8 12H5M19 12h2.2M5.5 5.5l1.6 1.6M16.9 16.9l1.6 1.6M18.5 5.5l-1.6 1.6M7.1 16.9l-1.6 1.6"/>
+                </svg>
+                <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/>
+                </svg>
+            </button>
         </div>
     </header>
 
     <div class="app-shell">
         <main class="content" id="main">
+            <!-- 所有页面共用包名列表的保存状态 -->
+            <div class="pkg-banner" id="pkgBanner" role="status" aria-live="polite" hidden>
+                <p class="pkg-banner-line" id="pkgBannerLine"></p>
+                <button class="pkg-banner-link" id="pkgDraftLink" type="button" hidden>前往包名列表</button>
+                <button class="pkg-banner-link" id="pkgRetryLink" type="button" aria-haspopup="dialog" aria-controls="reloadDialog" hidden>点击此处重试重启服务</button>
+            </div>
+
             <!-- ==================== 主页 ==================== -->
             <section class="page is-active" id="page-home" aria-label="主页">
                 <!-- 运行状态 -->
@@ -86,6 +109,9 @@
                             <circle cx="16" cy="12" r="1" fill="currentColor" stroke="none"/>
                             <circle cx="18" cy="14" r="1" fill="currentColor" stroke="none"/>
                         </svg>
+                        <svg class="mode-icon-charging" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round">
+                            <path d="M14 2 4.5 13H11l-1 9 9.5-12H13Z"/>
+                        </svg>
                         <svg class="mode-icon-error" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                             <path d="M12 3.5 21 20H3L12 3.5Z"/>
                             <path d="M12 9.5v4.5"/>
@@ -107,7 +133,7 @@
                 <section class="panel cpu-panel reveal" style="--reveal-i: 2" aria-labelledby="cpuTitle">
                     <header class="panel-head">
                         <div class="panel-title">
-                            <span class="panel-kicker">CPU</span>
+                            <span class="panel-kicker" id="cpuTitle">CPU</span>
                             
                         </div>
                         <span class="legend-chip">当前 / 最大</span>
@@ -160,7 +186,7 @@
                 <section class="panel gpu-panel reveal" style="--reveal-i: 3" aria-labelledby="gpuTitle">
                     <header class="panel-head">
                         <div class="panel-title">
-                            <span class="panel-kicker">GPU</span>
+                            <span class="panel-kicker" id="gpuTitle">GPU</span>
                             
                         </div>
                         <span class="legend-chip">当前 / 最大</span>
@@ -222,25 +248,46 @@
                             <h3>主题模式</h3>
                         </div>
                     </header>
-                    <div class="segmented" id="themeSegment" role="group" aria-label="主题模式">
-                        <button type="button" data-theme-choice="auto" class="is-active">跟随系统</button>
-                        <button type="button" data-theme-choice="light">浅色</button>
-                        <button type="button" data-theme-choice="dark">深色</button>
+                    <div class="setting-row">
+                        <div class="row-copy">
+                            <strong>跟随系统</strong>
+                            <span>开启后随系统深浅色切换，关闭后手动选择</span>
+                        </div>
+                        <label class="switch">
+                            <input type="checkbox" id="themeFollowToggle" checked>
+                            <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                            <span class="sr-only">跟随系统主题</span>
+                        </label>
                     </div>
-                   
+                </section>
+
+                <section class="panel">
+                    <header class="panel-head">
+                        <div class="panel-title"><h3>调度策略</h3></div>
+                    </header>
+                    <div class="setting-row">
+                        <div class="row-copy">
+                            <strong>充电时解除限频</strong>
+                            <span id="chargeHint">接入支持的充电器后静默解除限频，满电仍生效。普通电脑 USB 口通常不触发。</span>
+                        </div>
+                        <label class="switch">
+                            <input type="checkbox" id="chargeToggle" aria-describedby="chargeHint">
+                            <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                            <span class="sr-only">充电时解除限频</span>
+                        </label>
+                    </div>
                 </section>
 
                 <section class="panel">
                     <header class="panel-head">
                         <div class="panel-title">
-                            
                             <h3>反馈方式</h3>
                         </div>
                     </header>
                     <div class="setting-row">
                         <div class="row-copy">
                             <strong>振动提示</strong>
-                            <span>模式切换时提供触感反馈</span>
+                            <span>日常与游戏模式互切时振动</span>
                         </div>
                         <label class="switch">
                             <input type="checkbox" id="vibrateToggle" checked>
@@ -251,7 +298,7 @@
                     <div class="setting-row">
                         <div class="row-copy">
                             <strong>信息提示</strong>
-                            <span>模式切换后显示简短提示</span>
+                            <span>日常与游戏模式互切时发送通知</span>
                         </div>
                         <label class="switch">
                             <input type="checkbox" id="messageToggle" checked>
@@ -271,7 +318,7 @@
                     <div class="setting-row">
                         <div class="row-copy">
                             <strong>写入日志</strong>
-                            <span>记录限频策略的切换与异常</span>
+                            <span>记录模式切换，另存最近 20 次充电模式的诊断信息</span>
                         </div>
                         <label class="switch">
                             <input type="checkbox" id="logToggle" checked>
@@ -282,7 +329,7 @@
                     <div class="setting-row">
                         <div class="row-copy">
                             <strong>自动清理</strong>
-                            <span>日志超过阈值时自动截断</span>
+                            <span>运行日志超过阈值时自动截断</span>
                         </div>
                         <label class="switch">
                             <input type="checkbox" id="autoCleanToggle" checked>
@@ -322,8 +369,8 @@
                     
                 </section>
 
-                <button class="btn btn-secondary save-btn" id="saveSettings" type="button">保存设置</button>
-                <p class="hint">设置将写入模块配置文件 config.conf</p>
+                <button class="btn btn-secondary save-btn" id="saveSettings" type="button" disabled>保存设置</button>
+                <p class="hint" id="settingsHint">保存后，充电策略在下一轮检测时生效</p>
             </section>
 
             <!-- ==================== 包名列表（子页面） ==================== -->
@@ -340,7 +387,7 @@
                 <section class="panel pkg-panel reveal" style="--reveal-i: 0" aria-labelledby="pkgTitle">
                     <header class="pkg-head">
                         <h3 class="pkg-title" id="pkgTitle">游戏包名列表</h3>
-                        <p class="pkg-desc">每行一个包名，# 开头为注释。前台命中列表即解除限频。</p>
+                        <p class="pkg-desc">每行一个包名，# 开头为注释。前台命中列表即解除限频。保存后自动重启服务生效，后台守护每 30 秒检查一次，可能需要等待数十秒。</p>
                     </header>
 
                     <div class="pkg-count-row">
@@ -362,7 +409,7 @@
                         <textarea class="pkg-editor" id="pkgEditor" rows="10"
                             spellcheck="false" autocapitalize="off" autocomplete="off"
                             aria-describedby="pkgDescText"></textarea>
-                        <span class="sr-only" id="pkgDescText">每行一个包名，井号开头为注释，需手动重启脚本才能生效</span>
+                        <span class="sr-only" id="pkgDescText">每行一个包名，井号开头为注释，保存后重启服务生效</span>
                     </div>
 
                     <div class="pkg-actions">
@@ -370,7 +417,7 @@
                             <span class="btn-label">保存</span>
                         </button>
                         <button class="btn btn-secondary" id="pkgReloadBtn" type="button">
-                            <span class="btn-label">重新加载</span>
+                            <span class="btn-label">重新读取</span>
                         </button>
                     </div>
                 </section>
@@ -388,17 +435,26 @@
                 </div>
 
                 <section class="panel">
-                    <div class="info-row"><span>模块版本</span><strong>C1.5.2-Preview</strong></div>
+                    <div class="info-row"><span>模块版本</span><strong id="moduleVersion">C1.5.5-Beta</strong></div>
                     <div class="info-row"><span>适配平台</span><strong>Snapdragon 8 Gen 5</strong></div>
-                    <div class="info-row"><span>构建时间</span><strong>2026-12-05 12:45</strong></div>
+                    <div class="info-row"><span>构建时间</span><strong id="buildTime">2026-12-28 00:40:28</strong></div>
                     <div class="info-row"><span>交流群</span><strong>915245823</strong></div>
                 </section>
 
                 <section class="panel about-note">
-                    <p>日用时限制频率避免爆发带来的高功耗，游戏时解除限制放给系统调度</p>
+                    <p>日常限频以降低功耗，游戏和相机交由系统调度。可在设置中开启充电时解除限频。</p>
                 </section>
 
-                <p class="about-foot">晨夕敛光 · C1.5.2-Preview</p>
+                <a class="panel feedback-card" href="mailto:feedback@322409.xyz" id="betaFeedback" aria-haspopup="dialog">
+                    <span class="feedback-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+                            <rect x="3" y="5" width="18" height="14" rx="3"/><path d="m4 7 8 6 8-6"/>
+                        </svg>
+                    </span>
+                    <span class="row-copy"><strong>Beta版-独立反馈渠道</strong><span>feedback@322409.xyz</span></span>
+                    <span class="chevron" aria-hidden="true">›</span>
+                </a>
+                <p class="about-foot">晨夕敛光 · C1.5.5-Beta</p>
             </section>
         </main>
 
@@ -440,6 +496,38 @@
     </div>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+    <dialog class="dialog-panel feedback-dialog" id="feedbackDialog" aria-labelledby="feedbackTitle">
+        <h3 class="dialog-title" id="feedbackTitle">Beta 版反馈</h3>
+        <p class="dialog-desc">收件人　feedback@322409.xyz</p>
+        <p class="dialog-desc">将预填模块、KernelSU 和系统版本。请在邮件应用里补充问题并确认发送。</p>
+        <div class="feedback-choice" id="attachmentOptions" hidden>
+            <label><input type="checkbox" id="includeChargeLog"> 附上充电诊断</label>
+            <p class="dialog-desc">仅包含版本信息和独立充电日志。会在下载目录保留一份 TXT 副本，发送后可自行删除。</p>
+            <select id="mailClient" aria-label="选择附件使用的邮件应用" hidden></select>
+        </div>
+        <details id="feedbackDetails" hidden>
+            <summary>预览反馈内容</summary>
+            <pre id="feedbackPreview"></pre>
+        </details>
+        <p class="dialog-desc" role="status" id="feedbackStatus"></p>
+        <div class="dialog-actions">
+            <button class="btn btn-secondary" id="feedbackClose" type="button">关闭</button>
+            <button class="btn btn-primary" id="feedbackCompose" type="button" disabled>打开邮件</button>
+        </div>
+    </dialog>
+
+    <!-- 仅在服务重启未确认或守护未运行时提供手动重试重启 -->
+    <div class="dialog-backdrop" id="reloadDialog" hidden>
+        <div class="dialog-panel" role="dialog" aria-modal="true" aria-labelledby="reloadDialogTitle" aria-describedby="reloadDialogDesc">
+            <h3 class="dialog-title" id="reloadDialogTitle">确认重启服务？</h3>
+            <p class="dialog-desc" id="reloadDialogDesc">守护运行时会终止当前主进程并等待它拉起新实例；守护未运行时不会终止主进程。此操作不会重新写入包名文件。</p>
+            <div class="dialog-actions">
+                <button class="btn btn-secondary" id="reloadCancelBtn" type="button">取消</button>
+                <button class="btn btn-primary" id="reloadConfirmBtn" type="button">确认重启</button>
+            </div>
+        </div>
+    </div>
 
     <script src="script.js"></script>
 </body>
