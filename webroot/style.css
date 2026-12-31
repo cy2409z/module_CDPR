@@ -737,6 +737,12 @@ html[data-resolved-theme="dark"] .theme-icon-moon {
     text-overflow: ellipsis;
 }
 
+.mode-banner[data-mode="charging"] .mode-desc {
+    overflow: visible;
+    white-space: normal;
+    line-height: 1.45;
+}
+
 .mode-badge {
     flex: 0 0 auto;
     display: inline-flex;
@@ -1473,16 +1479,21 @@ html[data-resolved-theme="dark"] .theme-icon-moon {
     min-width: 0;
 }
 
-/* 包名列表的保存状态 */
-.pkg-banner {
+/* 所有页面共用的保存状态 */
+.banner-stack {
     position: sticky;
     top: calc(var(--topbar-h) + env(safe-area-inset-top) + 8px);
     z-index: 1;
+    display: grid;
+    gap: 10px;
+    margin-bottom: 10px;
+}
+
+.pkg-banner {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
     gap: 2px;
-    margin-bottom: 10px;
     padding: 10px 14px;
     border: 1px solid var(--accent);
     border-radius: 12px;
@@ -1492,6 +1503,7 @@ html[data-resolved-theme="dark"] .theme-icon-moon {
     animation: pkg-banner-drop 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+.banner-stack[hidden],
 .pkg-banner[hidden],
 body.subpage-active #pkgDraftLink {
     display: none;
@@ -1545,6 +1557,12 @@ body.subpage-active #pkgDraftLink {
     border-radius: 4px;
     outline: 2px solid var(--focus);
     outline-offset: 2px;
+}
+
+#saveSettings.is-highlighted {
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+    box-shadow: 0 0 0 7px var(--accent-soft), var(--shadow-lg);
 }
 
 @keyframes pkg-banner-drop {

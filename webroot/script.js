@@ -61,6 +61,8 @@
     const CONFIG_FILE = MODULE_DIR + "/res/config.conf";
     const PID_FILE = MODULE_DIR + "/res/module.pid";
     const CONFIG_HELPER = MODULE_DIR + "/scripts/config_helper.sh";
+    const PACKAGE_HELPER = MODULE_DIR + "/scripts/packages.sh";
+    const READ_PACKAGES = `sh '${PACKAGE_HELPER}' read`;
 
     const SYSFS = {
         midMax: "/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq",
@@ -70,6 +72,9 @@
         gpuMax: "/sys/class/kgsl/kgsl-3d0/gmu/dcvs/aggregated_max_gpuclk",
         gpuCur: "/sys/class/kgsl/kgsl-3d0/gpuclk"
     };
+    // 先连续采三路当前值，再读上限。读失败时清空变量，避免沿用上一轮的值。
+    const SAMPLE_KEYS = ["midCur", "bigCur", "gpuCur", "midMax", "bigMax", "gpuMax"];
+    const SAMPLE_READS = SAMPLE_KEYS.map(key => `${key}=; read -r ${key} < '${SYSFS[key]}' || :`).join("\n");
 
     function hasRoot() {
         return (
@@ -160,13 +165,20 @@
         });
     }
 
-    // 一次 exec 读多个文件：SukiSU 的 exec 是并发协程，首屏一次发 9 个请求容易撞上回调丢失，
-    // 合并成一条命令后只剩 1 次桥接。分段标记带随机后缀，避免文件内容恰好以标记开头导致错位；
-    // 每段前先 echo 一个空行，防止上一个文件末尾无换行时把标记粘到内容后面。
-    async function readSnapshotFiles(paths, timeoutMs = 0) {
+    // 与 main.sh 的 readv 一样用内建 read。采样前不启动外部命令。
+    async function readSnapshotFiles({ initial = false, includeSettings = false } = {}) {
         const marker = "__cx" + Math.random().toString(36).slice(2, 10) + "__";
-        // 与其他文件共用一次桥接。只认完整的脚本参数，避免进程号复用误报。
-        const cmd = `d='${MODULE_DIR}'; p=''; status=unknown
+        const values = SAMPLE_KEYS.map(key => `echo '${marker}${SYSFS[key]}'; printf '%s\\n' "$${key}"`).join("\n");
+        // 首屏只读一次完整包名文件，沿用编辑器的 Base64 校验。普通刷新只需计数。
+        const extras = includeSettings ? `echo '${marker}${CONFIG_FILE}'
+if cat '${CONFIG_FILE}' 2>/dev/null; then echo ''; echo '${marker}config_ok'; fi
+echo ''; echo '${marker}${GAMES_FILE}'
+${READ_PACKAGES}` : `echo '${marker}${GAMES_FILE}'; cat '${GAMES_FILE}' 2>/dev/null`;
+        const cmd = `{
+${SAMPLE_READS}
+} 2>/dev/null
+${values}
+d='${MODULE_DIR}'; p=''; status=unknown
 if [ -r '${PID_FILE}' ]; then
     read -r p < '${PID_FILE}'
     case "$p" in ''|*[!0-9]*|0|1) ;;
@@ -177,10 +189,12 @@ if [ -r '${PID_FILE}' ]; then
     esac
 elif [ -x "$d/res" ] && [ ! -e '${PID_FILE}' ]; then status=stopped; fi
 echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
-` + paths
-            .map((path) => `echo ''; echo '${marker}${path}'; cat '${path}' 2>/dev/null`)
-            .join("; ");
-        const result = await execShell(cmd, timeoutMs);
+echo '${marker}${STATE_FILE}'
+{
+    while IFS= read -r state || [ -n "$state" ]; do printf '%s\\n' "$state"; done < '${STATE_FILE}'
+} 2>/dev/null || :
+${extras}`;
+        const result = await execShell(cmd, initial ? 8000 : 5000);
 
         const sections = {};
         let current = null;
@@ -196,9 +210,18 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
         });
 
         const files = {};
-        [PID_FILE, ...paths].forEach((path) => {
+        [PID_FILE, STATE_FILE, GAMES_FILE, CONFIG_FILE, ...Object.values(SYSFS)].forEach((path) => {
             files[path] = (sections[path] || []).join("\n").trim();
         });
+        if (includeSettings) {
+            if (!sections.config_ok) files[CONFIG_FILE] = null;
+            try {
+                files[GAMES_FILE] = decodePackageText({ ...result, out: files[GAMES_FILE] });
+            } catch (error) {
+                // 读取失败不能当成可编辑的空白名单，也不影响服务和频率展示。
+                files[GAMES_FILE] = null;
+            }
+        }
 
         return { files, code: result.code, err: result.err };
     }
@@ -308,8 +331,8 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
         },
         charging: {
             id: "charging",
-            name: "充电模式",
-            desc: "限频已解除",
+            name: "充电模式（实验性功能）",
+            desc: "已经过实测，但不保证稳定性",
             badge: "系统接管"
         },
         error: {
@@ -329,7 +352,7 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
             case "charging": return MODE_PRESETS.charging;
             case "game_unconfirmed":
             case "charging_unconfirmed":
-                return { id: "error", name: state.startsWith("charging") ? "充电模式" : "游戏模式",
+                return { id: "error", name: state.startsWith("charging") ? "充电模式（实验性功能）" : "游戏模式",
                     desc: "部分频率节点操作失败", badge: "解除未确认" };
             default: return { id: "error", name: "模式未知", desc: "等待有效的模式记录", badge: "未确认" };
         }
@@ -342,23 +365,8 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
                 return errorSnapshot();
             }
 
-            // 首屏包含创建 root shell 的开销，超时放宽。
-            const timeoutMs = options.initial ? 8000 : 5000;
-
             try {
-                const { files, code, err } = await readSnapshotFiles(
-                    [
-                        STATE_FILE,
-                        GAMES_FILE,
-                        SYSFS.midMax,
-                        SYSFS.midCur,
-                        SYSFS.bigMax,
-                        SYSFS.bigCur,
-                        SYSFS.gpuMax,
-                        SYSFS.gpuCur
-                    ],
-                    timeoutMs
-                );
+                const { files, code, err } = await (options.startup ?? readSnapshotFiles(options));
 
                 // 宿主丢回调不会抛异常，只能靠返回的 code/err 判断。
                 const timedOut = code !== 0 && err === "timeout";
@@ -441,22 +449,24 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
             }).length;
     }
 
-    const PACKAGE_HELPER = MODULE_DIR + "/scripts/packages.sh";
+    function decodePackageText(result) {
+        const match = /^([A-Za-z0-9+/=\s]*)\.$/.exec(result.out.trim());
+        if (result.code !== 0 || !match) {
+            throw new Error(result.err || "read_failed");
+        }
+        // Base64 保留空列表、结尾换行及中文注释。缺少结束标记时禁止覆盖文件。
+        const encoded = match[1].replace(/\s/g, "");
+        const bytes = Uint8Array.from(atob(encoded), ch => ch.charCodeAt(0));
+        return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    }
+
     const RESTART_TOKEN_RE = /^(none|[0-9]+:[0-9]*)$/;
     const packageStore = {
         async fetchPackages() {
             if (!hasRoot()) {
                 return { text: safeStorage.get(PACKAGES_KEY) ?? buildMockPackageText() };
             }
-            const r = await execShell(`sh '${PACKAGE_HELPER}' read`, 5000);
-            const match = /^([A-Za-z0-9+/=\s]*)\.$/.exec(r.out.trim());
-            if (r.code !== 0 || !match) {
-                throw new Error(r.err || "read_failed");
-            }
-            // Base64 只承载完整文件字节，允许空列表、结尾换行及中文注释。
-            const encoded = match[1].replace(/\s/g, "");
-            const bytes = Uint8Array.from(atob(encoded), ch => ch.charCodeAt(0));
-            return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes) };
+            return { text: decodePackageText(await execShell(READ_PACKAGES, 5000)) };
         },
         async save(text) {
             if (!hasRoot()) {
@@ -566,6 +576,10 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
             cancelAnimationFrame(numberFrames.get(element));
             numberFrames.delete(element);
         }
+        // 先取消未结束的动画，避免它在下一帧覆盖已经相同的值。
+        if (element.textContent === String(endValue)) {
+            return;
+        }
 
         if (REDUCED_MOTION.matches || duration <= 0) {
             element.textContent = String(endValue);
@@ -619,12 +633,15 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
         );
     }
 
+    const gaugeValues = new WeakMap();
     function setGauge(ring, percent, { animate = true } = {}) {
         if (!ring) {
             return;
         }
 
         const safePercent = clamp(Number(percent) || 0, 0, 100);
+        if (gaugeValues.get(ring) === safePercent) return;
+        gaugeValues.set(ring, safePercent);
         const offset = RING_CIRCUMFERENCE * (1 - safePercent / 100);
 
         ring.style.strokeDasharray = String(RING_CIRCUMFERENCE);
@@ -759,7 +776,7 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
     /* ==================== 刷新流程 ==================== */
     let refreshing = false;
 
-    async function refreshData({ initial = false, silent = false } = {}) {
+    async function refreshData({ initial = false, silent = false, startup = null } = {}) {
         if (refreshing) {
             return;
         }
@@ -779,7 +796,7 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
         }
 
         try {
-            const snapshot = await dataSource.fetchSnapshot({ initial });
+            const snapshot = await dataSource.fetchSnapshot({ initial, startup });
             renderSnapshot(snapshot, { initial, silent });
 
             if (!initial && !silent) {
@@ -799,6 +816,11 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
                 button.classList.remove("is-refreshing");
                 button.removeAttribute("aria-busy");
                 label.textContent = "刷新数据";
+            }
+            // 手动刷新或首屏慢回调后，留足一个周期。隐藏和静态预览时不启动计时器。
+            if (!silent && autoTimer) {
+                stopAutoRefresh();
+                startAutoRefresh();
             }
         }
     }
@@ -951,7 +973,7 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
         }
     }
 
-    function switchPage(pageName, { feedback = true, recordHistory = false } = {}) {
+    function switchPage(pageName, { feedback = true, recordHistory = false, scroll = true } = {}) {
         const target = $(`#page-${pageName}`);
         if (!target) {
             return;
@@ -979,10 +1001,12 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
         if (feedback) {
             haptic(5);
         }
-        window.scrollTo({
-            top: 0,
-            behavior: REDUCED_MOTION.matches ? "auto" : "smooth"
-        });
+        if (scroll) {
+            window.scrollTo({
+                top: 0,
+                behavior: REDUCED_MOTION.matches ? "auto" : "smooth"
+            });
+        }
 
         if (recordHistory) {
             pushPageHistory(pageName);
@@ -1053,7 +1077,7 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
 
     // 反馈只在主动点击时读取，预览和附件使用相同快照，不在网页中持久化。
     function initFeedback() {
-        const card = $("#betaFeedback");
+        const card = $("#feedbackCard");
         const dialog = $("#feedbackDialog");
         const button = $("#feedbackCompose");
         const status = $("#feedbackStatus");
@@ -1179,7 +1203,64 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
         cleanSize: 10240
     };
 
-    async function readStoredSettings() {
+    let settingsBaseline = null;
+    let settingsSaving = false;
+    let settingsSucceeded = false;
+    let settingsSaveError = "";
+    let saveHighlightTimer = 0;
+
+    function readSettingsForm() {
+        return {
+            charge: $("#chargeToggle").checked,
+            vibrate: $("#vibrateToggle").checked,
+            message: $("#messageToggle").checked,
+            log: $("#logToggle").checked,
+            autoClean: $("#autoCleanToggle").checked,
+            cleanSize: $("#cleanSize").value
+        };
+    }
+
+    function updateBannerStack() {
+        $("#bannerStack").hidden = $("#settingsBanner").hidden && $("#pkgBanner").hidden;
+    }
+
+    function updateSettingsBanner() {
+        const dirty = settingsBaseline !== null && JSON.stringify(readSettingsForm()) !== JSON.stringify(settingsBaseline);
+        const state = settingsSaving ? "saving" : settingsSaveError ? "failed"
+            : dirty ? "unsaved" : settingsSucceeded ? "success" : "hidden";
+        const banner = $("#settingsBanner");
+        const messages = {
+            unsaved: "设置有未保存的修改",
+            saving: "正在保存设置…",
+            success: "设置保存成功",
+            failed: settingsSaveError
+        };
+        banner.dataset.state = state;
+        $("#settingsBannerLine").textContent = messages[state] || "";
+        $("#settingsSaveLink").hidden = state !== "unsaved" && state !== "failed";
+        banner.hidden = state === "hidden";
+        $("#saveSettings").disabled = settingsBaseline === null || settingsSaving;
+        updateBannerStack();
+    }
+
+    function clearSaveHighlight() {
+        window.clearTimeout(saveHighlightTimer);
+        $("#saveSettings").classList.remove("is-highlighted");
+    }
+
+    function goToSettingsSave() {
+        switchPage("settings", { scroll: false });
+        requestAnimationFrame(() => {
+            const button = $("#saveSettings");
+            clearSaveHighlight();
+            button.classList.add("is-highlighted");
+            button.focus({ preventScroll: true });
+            button.scrollIntoView({ behavior: REDUCED_MOTION.matches ? "auto" : "smooth", block: "center" });
+            saveHighlightTimer = window.setTimeout(clearSaveHighlight, 3000);
+        });
+    }
+
+    async function readStoredSettings(startup = null) {
         if (!hasRoot()) {
             // 无 root 保留原 localStorage 行为，便于开发预览。
             const raw = safeStorage.get(SETTINGS_KEY);
@@ -1201,9 +1282,16 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
         }
 
         try {
-            const r = await execShell(`cat '${CONFIG_FILE}' 2>/dev/null`, 5000);
-            const cfg = parseConfig(r.out);
-            if (r.code !== 0 || ![cfg.WRITE_LOG, cfg.MESSAGE, cfg.VIBRATE, cfg.CHARGE_UNLOCK ?? "0"].every(v => /^[01]$/.test(v))
+            let content;
+            if (startup) {
+                content = (await startup).files[CONFIG_FILE];
+            } else {
+                const r = await execShell(`cat '${CONFIG_FILE}' 2>/dev/null`, 5000);
+                if (r.code !== 0) return null;
+                content = r.out;
+            }
+            const cfg = parseConfig(content);
+            if (![cfg.WRITE_LOG, cfg.MESSAGE, cfg.VIBRATE, cfg.CHARGE_UNLOCK ?? "0"].every(v => /^[01]$/.test(v))
                 || !/^\d{1,10}$/.test(cfg.MAX_SIZE) || Number(cfg.MAX_SIZE) > 2147483647) return null;
             const maxSize = Number.parseInt(cfg.MAX_SIZE || "0", 10) || 0;
             return {
@@ -1261,65 +1349,76 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
         updateDependentFields();
     }
 
-    async function saveSettings(settings) {
+    async function saveSettings() {
+        if (settingsSaving || settingsBaseline === null) return;
+        const submitted = readSettingsForm();
+        const settings = { ...submitted, cleanSize: Number(submitted.cleanSize) };
         const charge = settings.charge ? "1" : "0";
         const writeLog = settings.log ? "1" : "0";
         const vibrate = settings.vibrate ? "1" : "0";
         const message = settings.message ? "1" : "0";
         const maxSize =
-            settings.log && settings.autoClean && settings.cleanSize > 0
-                ? String(settings.cleanSize)
+            settings.log && settings.autoClean
+                ? submitted.cleanSize
                 : "0";
 
-        const button = $("#saveSettings");
-        if (button) {
-            button.disabled = true;
-        }
+        settingsSaving = true;
+        settingsSaveError = "";
+        clearSaveHighlight();
+        updateSettingsBanner();
 
         try {
+            if (!/^\d{1,10}$/.test(maxSize) || Number(maxSize) > 2147483647) {
+                settingsSaveError = "日志阈值无效，请检查后保存";
+                return;
+            }
             if (!hasRoot()) {
-                safeStorage.set(SETTINGS_KEY, JSON.stringify(settings));
+                if (!safeStorage.set(SETTINGS_KEY, JSON.stringify(settings))) {
+                    settingsSaveError = "设置保存失败，请重试";
+                    return;
+                }
+                settingsBaseline = submitted;
+                settingsSucceeded = true;
                 haptic(10);
                 showToast("设置已保存（本地预览）");
                 return;
             }
 
-            if (!/^\d{1,10}$/.test(maxSize) || Number(maxSize) > 2147483647) {
-                showToast("日志阈值超出范围");
-                return;
-            }
             const r = await execShell(`sh '${CONFIG_HELPER}' save ${writeLog} ${maxSize} ${vibrate} ${message} ${charge}`, 5000);
             if (r.code !== 0) {
                 const saved = r.err === "timeout" && await readStoredSettings();
                 if (!saved || saved.charge !== settings.charge || saved.log !== settings.log ||
-                    saved.vibrate !== settings.vibrate || saved.message !== settings.message || String(saved.cleanSize) !== maxSize) {
-                    showToast("设置保存未确认，请重新读取后检查");
+                    saved.vibrate !== settings.vibrate || saved.message !== settings.message || saved.cleanSize !== Number(maxSize)) {
+                    settingsSaveError = "设置保存未确认，请重试";
                     return;
                 }
             }
+            // 只把本次提交作为已保存基线。等待期间的新修改继续显示未保存提示。
+            settingsBaseline = submitted;
+            settingsSucceeded = true;
             haptic(10);
             showToast("设置已保存");
         } catch (error) {
             console.error("保存设置失败", error);
-            showToast("保存失败，请稍后再试");
+            settingsSaveError = "设置保存失败，请重试";
         } finally {
-            if (button) {
-                button.disabled = false;
-            }
+            settingsSaving = false;
+            updateSettingsBanner();
         }
     }
 
-    async function initSettings() {
+    async function initSettings(startup) {
         // 先绑定事件（不依赖远程数据），避免 await 期间用户操作无响应。
-        const logToggle = $("#logToggle");
-        const autoCleanToggle = $("#autoCleanToggle");
-
-        if (logToggle) {
-            logToggle.addEventListener("change", updateDependentFields);
-        }
-        if (autoCleanToggle) {
-            autoCleanToggle.addEventListener("change", updateDependentFields);
-        }
+        ["chargeToggle", "vibrateToggle", "messageToggle", "logToggle", "autoCleanToggle", "cleanSize"].forEach(id => {
+            const onEdit = () => {
+                updateDependentFields();
+                settingsSaveError = "";
+                updateSettingsBanner();
+            };
+            $("#" + id).addEventListener("input", onEdit);
+            $("#" + id).addEventListener("change", onEdit);
+        });
+        $("#settingsSaveLink").addEventListener("click", goToSettingsSave);
 
         $$(".row-link").forEach((row) => {
             row.addEventListener("click", () => {
@@ -1337,27 +1436,18 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
 
         const saveButton = $("#saveSettings");
         if (saveButton) {
-            saveButton.addEventListener("click", () => {
-                const settings = {
-                    charge: $("#chargeToggle").checked,
-                    vibrate: $("#vibrateToggle")?.checked !== false,
-                    message: $("#messageToggle")?.checked !== false,
-                    log: $("#logToggle")?.checked !== false,
-                    autoClean: $("#autoCleanToggle")?.checked !== false,
-                    cleanSize: Number.parseInt($("#cleanSize")?.value, 10) || 0
-                };
-                saveSettings(settings);
-            });
+            saveButton.addEventListener("click", saveSettings);
         }
 
         // 首次读取失败时不允许用默认值覆盖已安装的配置。
-        const settings = await readStoredSettings();
+        const settings = await readStoredSettings(startup);
         if (!settings) {
             $("#settingsHint").textContent = "无法读取有效配置，已暂停保存。请重新打开 WebUI。";
             return;
         }
         applySettings(settings);
-        saveButton.disabled = false;
+        settingsBaseline = readSettingsForm();
+        updateSettingsBanner();
     }
 
     /* ==================== 包名列表子页面 ==================== */
@@ -1410,6 +1500,7 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
         $("#pkgDraftLink").hidden = state !== "unsaved";
         $("#pkgRetryLink").hidden = state !== "failed" && state !== "service_inactive";
         banner.hidden = state === "hidden";
+        updateBannerStack();
     }
 
     function openRestartDialog() {
@@ -1450,7 +1541,7 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
         reloadDialogReturnFocus = null;
     }
 
-    function initPackages() {
+    function initPackages(startup) {
         const editor = $("#pkgEditor");
         if (!editor) {
             return;
@@ -1745,21 +1836,24 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
         };
 
         // 首次打开恢复草稿，手动重新读取成功才放弃草稿。手动重新读取不会替代服务重启。
-        const loadPackages = async (initial = false) => {
+        const loadPackages = async (initial = false, firstRead = null) => {
             if (!initial && (savingText !== null || restartState === "pending")) {
                 return;
             }
             saveButton.disabled = reloadButton.disabled = true;
             editor.readOnly = addButton.disabled = true;
             try {
-                const { text } = await packageStore.fetchPackages();
+                const text = firstRead
+                    ? (await firstRead).files[GAMES_FILE]
+                    : (await packageStore.fetchPackages()).text;
+                if (text == null) throw new Error("read_failed");
                 writeFailed = false;
                 const restoreDraft = savedText === null && draft !== null;
                 savedText = text.replace(/\r\n?/g, "\n");
                 editor.value = restoreDraft ? draft : savedText;
                 syncDraft();
                 updatePkgCount(editor.value, { animate: !initial });
-                syncGameCounts(countPackages(savedText));
+                if (!firstRead) syncGameCounts(countPackages(savedText));
                 if (!restartRestored) {
                     restoreRestartRecord();
                 }
@@ -1877,7 +1971,7 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
             updatePkgCount(draft, { animate: false });
         }
         updateBanner();
-        loadPackages(true);
+        loadPackages(true, startup);
         document.addEventListener("visibilitychange", checkRestart);
     }
 
@@ -1897,9 +1991,11 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
 
         initNavigation();
         initRipples();
-        initSettings();
+        // 三处共用首屏请求，后续刷新、手动重读及保存后的核对始终读取新数据。
+        const startup = hasRoot() ? readSnapshotFiles({ initial: true, includeSettings: true }) : null;
+        initSettings(startup);
         initFeedback();
-        initPackages();
+        initPackages(startup);
 
         const refreshButton = $("#refreshBtn");
         if (refreshButton) {
@@ -1907,7 +2003,7 @@ echo '${marker}${PID_FILE}'; printf '%s %s\\n' "$status" "$p"
         }
 
         // 首屏立即渲染，随后进入自动刷新流程。
-        refreshData({ initial: true });
+        refreshData({ initial: true, startup });
 
         // 自动刷新（?static=1 时关闭，与静态预览语义一致）。
         document.documentElement.classList.toggle("page-hidden", document.hidden);

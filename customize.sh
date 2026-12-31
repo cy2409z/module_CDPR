@@ -1,7 +1,7 @@
 SKIPUNZIP=1
 
 ui_print "晨夕敛光 - 骁龙8Gen5限频"
-ui_print "当前版本：C1.5.5-Beta - 2026-12-28 00:40:28"
+ui_print "当前版本：C1.5.5 - 2027-01-01 00:18:52"
 
 #设备信息
 SOC_MODEL=$(getprop ro.soc.model)
@@ -409,7 +409,7 @@ set_perm $MODPATH/scripts/feedback.sh 0 0 0755
 [ ! -f "$MODPATH/充电日志.log" ] || set_perm "$MODPATH/充电日志.log" 0 0 0600
 
 ui_print "权限设置完成！"
-ui_print "[ C1.5.5-Beta 更新内容 ]"
+ui_print "[ C1.5.5 更新内容 ]"
 ui_print "  ► 设置页新增充电时解除限频，默认关闭"
 ui_print "  ► 充电切换保持静默，首页显示充电模式"
 ui_print "  ► 独立记录充电诊断，可在关于页选择邮件反馈"

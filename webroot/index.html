@@ -34,7 +34,7 @@
         <div class="topbar-inner">
             <div class="topbar-copy">
                 <h1 class="topbar-title">晨夕敛光 - 骁龙8Gen5限频</h1>
-                <p class="topbar-version">版本：<strong>C1.5.5-Beta</strong></p>
+                <p class="topbar-version">版本：<strong>C1.5.5</strong></p>
             </div>
             <button class="theme-toggle" id="themeToggle" type="button" aria-label="切换到暗色模式" title="切换到暗色模式">
                 <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -50,11 +50,17 @@
 
     <div class="app-shell">
         <main class="content" id="main">
-            <!-- 所有页面共用包名列表的保存状态 -->
-            <div class="pkg-banner" id="pkgBanner" role="status" aria-live="polite" hidden>
-                <p class="pkg-banner-line" id="pkgBannerLine"></p>
-                <button class="pkg-banner-link" id="pkgDraftLink" type="button" hidden>前往包名列表</button>
-                <button class="pkg-banner-link" id="pkgRetryLink" type="button" aria-haspopup="dialog" aria-controls="reloadDialog" hidden>点击此处重试重启服务</button>
+            <!-- 所有页面共用保存状态，多个提示按顺序上下排列 -->
+            <div class="banner-stack" id="bannerStack" hidden>
+                <div class="pkg-banner" id="settingsBanner" role="status" aria-live="polite" hidden>
+                    <p class="pkg-banner-line" id="settingsBannerLine"></p>
+                    <button class="pkg-banner-link" id="settingsSaveLink" type="button" aria-controls="saveSettings" hidden>点击跳转保存</button>
+                </div>
+                <div class="pkg-banner" id="pkgBanner" role="status" aria-live="polite" hidden>
+                    <p class="pkg-banner-line" id="pkgBannerLine"></p>
+                    <button class="pkg-banner-link" id="pkgDraftLink" type="button" hidden>前往包名列表</button>
+                    <button class="pkg-banner-link" id="pkgRetryLink" type="button" aria-haspopup="dialog" aria-controls="reloadDialog" hidden>点击此处重试重启服务</button>
+                </div>
             </div>
 
             <!-- ==================== 主页 ==================== -->
@@ -435,9 +441,9 @@
                 </div>
 
                 <section class="panel">
-                    <div class="info-row"><span>模块版本</span><strong id="moduleVersion">C1.5.5-Beta</strong></div>
+                    <div class="info-row"><span>模块版本</span><strong id="moduleVersion">C1.5.5</strong></div>
                     <div class="info-row"><span>适配平台</span><strong>Snapdragon 8 Gen 5</strong></div>
-                    <div class="info-row"><span>构建时间</span><strong id="buildTime">2026-12-28 00:40:28</strong></div>
+                    <div class="info-row"><span>构建时间</span><strong id="buildTime">2027-01-01 00:18:52</strong></div>
                     <div class="info-row"><span>交流群</span><strong>915245823</strong></div>
                 </section>
 
@@ -445,16 +451,16 @@
                     <p>日常限频以降低功耗，游戏和相机交由系统调度。可在设置中开启充电时解除限频。</p>
                 </section>
 
-                <a class="panel feedback-card" href="mailto:feedback@322409.xyz" id="betaFeedback" aria-haspopup="dialog">
+                <a class="panel feedback-card" href="mailto:feedback@322409.xyz" id="feedbackCard" aria-haspopup="dialog">
                     <span class="feedback-icon" aria-hidden="true">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
                             <rect x="3" y="5" width="18" height="14" rx="3"/><path d="m4 7 8 6 8-6"/>
                         </svg>
                     </span>
-                    <span class="row-copy"><strong>Beta版-独立反馈渠道</strong><span>feedback@322409.xyz</span></span>
+                    <span class="row-copy"><strong>独立反馈渠道</strong><span>feedback@322409.xyz</span></span>
                     <span class="chevron" aria-hidden="true">›</span>
                 </a>
-                <p class="about-foot">晨夕敛光 · C1.5.5-Beta</p>
+                <p class="about-foot">晨夕敛光 · C1.5.5</p>
             </section>
         </main>
 
@@ -498,7 +504,7 @@
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
     <dialog class="dialog-panel feedback-dialog" id="feedbackDialog" aria-labelledby="feedbackTitle">
-        <h3 class="dialog-title" id="feedbackTitle">Beta 版反馈</h3>
+        <h3 class="dialog-title" id="feedbackTitle">充电反馈</h3>
         <p class="dialog-desc">收件人　feedback@322409.xyz</p>
         <p class="dialog-desc">将预填模块、KernelSU 和系统版本。请在邮件应用里补充问题并确认发送。</p>
         <div class="feedback-choice" id="attachmentOptions" hidden>

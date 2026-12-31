@@ -75,7 +75,7 @@ compose() {
         am start --user current -a android.intent.action.SEND -p "$pkg" -t text/plain \
             -d "$uri" --grant-read-uri-permission --eu android.intent.extra.STREAM "$uri" \
             --esa android.intent.extra.EMAIL feedback@322409.xyz \
-            --es android.intent.extra.SUBJECT '晨夕敛光 C1.5.5-Beta 充电反馈' \
+            --es android.intent.extra.SUBJECT '晨夕敛光 C1.5.5 充电反馈' \
             --es android.intent.extra.TEXT "$body" 2>&1
 MAIL_SHELL
     ) || return 2

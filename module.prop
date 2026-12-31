@@ -1,6 +1,6 @@
 id=module_CDPR
-name=晨夕敛光 - C1.5.5-Beta
-version=C1.5.5-Beta
-versionCode=20261228
+name=晨夕敛光 - C1.5.5
+version=C1.5.5
+versionCode=20261231
 author=晨阳
 description=日常限制 CPU/GPU 频率，游戏和相机交给系统调度。可选充电时静默解除限频，默认关闭。
